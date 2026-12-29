@@ -1,12 +1,21 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import multer from 'multer';
 import { db, UPLOADS_DIR } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
+
+let gracefulRestartHandler = null;
+let currentBootId = crypto.randomBytes(6).toString('hex');
+
+export function configureBackupServerRuntime({ bootId, onRestart } = {}) {
+  if (bootId) currentBootId = bootId;
+  if (typeof onRestart === 'function') gracefulRestartHandler = onRestart;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -723,56 +732,214 @@ router.post('/github/push-code', requireAuth, requireRole('hq_admin'), async (re
   }
 });
 
-// POST /api/backup/github/pull-code (Download latest app code zipball from GitHub, update source safely, rebuild!)
-router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (req, res) => {
+// ==================== NON-BLOCKING ANTI-STUCK APP UPDATER ====================
+
+const updateJob = {
+  status: 'idle', // idle | running | restarting | done | error
+  job_id: null,
+  step: '',
+  step_label: '',
+  progress: 0,
+  started_at: null,
+  finished_at: null,
+  files_updated: 0,
+  npm_server_ran: false,
+  npm_client_ran: false,
+  built: false,
+  will_restart: false,
+  safety_backup: null,
+  message: '',
+  error: null,
+  logs: [],
+};
+
+function pushUpdateLog(line) {
+  const clean = String(line || '').trim();
+  if (!clean) return;
+  const ts = new Date().toISOString().slice(11, 19);
+  updateJob.logs.push(`[${ts}] ${clean}`);
+  if (updateJob.logs.length > 80) {
+    updateJob.logs.splice(0, updateJob.logs.length - 80);
+  }
+}
+
+function getUpdateJobPublic() {
+  return {
+    ...updateJob,
+    boot_id: currentBootId,
+    platform: process.platform,
+  };
+}
+
+function sha256File(filePath) {
   try {
-    const s = getSettingsMap();
-    if (!s.github_repo || !s.github_token) {
-      return res.status(400).json({ error: 'Lengkapi Repository dan Token GitHub terlebih dahulu.' });
+    if (!fs.existsSync(filePath)) return '';
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      // Kill entire process group (child was spawned with detached: true on POSIX)
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
     }
-    const { owner, repo } = parseRepo(s.github_repo);
-    const branch = s.github_branch || 'main';
-    const runBuild = req.body?.run_build !== false;
+  } catch {
+    // ignore if already exited
+  }
+}
 
-    // Auto safety backup of data before code update
-    const safety = saveLocalSafetyBackup('auto-pre-code-update', req.user.full_name);
+function runCommandAsync(cmd, args, { cwd = ROOT_DIR, timeoutMs = 300_000, label = cmd } = {}) {
+  return new Promise((resolve, reject) => {
+    const isWin = process.platform === 'win32';
+    const child = spawn(cmd, args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: isWin,
+      detached: !isWin,
+      env: {
+        ...process.env,
+        CI: 'true',
+        FORCE_COLOR: '0',
+        NO_COLOR: '1',
+        npm_config_audit: 'false',
+        npm_config_fund: 'false',
+        npm_config_update_notifier: 'false',
+        npm_config_progress: 'false',
+      },
+    });
 
-    // Download zipball from GitHub API
+    let tail = '';
+    let settled = false;
+    let timedOut = false;
+
+    const handleChunk = (buf) => {
+      const text = buf.toString('utf8');
+      tail = (tail + text).slice(-4000);
+      const lines = text.split(/\r?\n/);
+      for (const l of lines) {
+        const t = l.trim();
+        if (t) pushUpdateLog(`${label}: ${t.slice(0, 220)}`);
+      }
+    };
+
+    child.stdout?.on('data', handleChunk);
+    child.stderr?.on('data', handleChunk);
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      pushUpdateLog(`TIMEOUT (${Math.round(timeoutMs / 1000)}s) pada "${label}", menghentikan proses agar tidak stuck...`);
+      killProcessTree(child);
+    }, timeoutMs);
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`Gagal menjalankan "${label}": ${err.message}`));
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        return reject(new Error(`Proses "${label}" melebihi batas waktu ${Math.round(timeoutMs / 1000)} detik dan dihentikan otomatis.`));
+      }
+      if (code !== 0) {
+        return reject(new Error(`Proses "${label}" gagal (exit code ${code}). ${tail.slice(-300)}`));
+      }
+      resolve(tail);
+    });
+  });
+}
+
+async function runCodeUpdateJob({ owner, repo, branch, token, repoFull, userName, runBuild, forceNpmInstall, autoRestart }) {
+  const tmpDir = path.join(os.tmpdir(), `sipal-update-${Date.now()}`);
+  try {
+    // 1. Safety backup + WAL checkpoint
+    updateJob.step = 'backup';
+    updateJob.step_label = 'Membuat safety backup database & checkpoint SQLite...';
+    updateJob.progress = 10;
+    pushUpdateLog('Membuat backup pengaman sebelum update kode...');
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore if busy
+    }
+    const safety = saveLocalSafetyBackup('auto-pre-code-update', userName);
+    updateJob.safety_backup = safety.filename;
+    pushUpdateLog(`Safety backup tersimpan: ${safety.filename}`);
+
+    // 2. Download zipball from GitHub with strict 90s timeout
+    updateJob.step = 'download';
+    updateJob.step_label = `Mengunduh source code terbaru dari GitHub (${repoFull} @ ${branch})...`;
+    updateJob.progress = 25;
+    pushUpdateLog(`Mengunduh arsip dari github.com/${repoFull} (${branch})...`);
+
     const zipRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(branch)}`, {
       headers: {
-        Authorization: `Bearer ${s.github_token}`,
+        Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
         'User-Agent': 'SIPAL-AirNav-App/1.0',
       },
       redirect: 'follow',
+      signal: AbortSignal.timeout(90_000),
     });
     if (!zipRes.ok) {
-      throw new Error(`Gagal mengunduh kode dari GitHub (${zipRes.status}).`);
+      throw new Error(`Gagal mengunduh kode dari GitHub (HTTP ${zipRes.status}).`);
     }
 
-    const tmpDir = path.join(os.tmpdir(), `sipal-update-${Date.now()}`);
     const zipPath = path.join(tmpDir, 'repo.zip');
     const extractDir = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractDir, { recursive: true });
-
     const arrBuf = await zipRes.arrayBuffer();
     fs.writeFileSync(zipPath, Buffer.from(arrBuf));
+    pushUpdateLog(`Arsip berhasil diunduh (${Math.round(arrBuf.byteLength / 1024)} KB).`);
 
-    // Extract zip using PowerShell Expand-Archive on Windows (or unzip on Linux/Mac)
+    // 3. Extract zip asynchronously (non-blocking)
+    updateJob.step = 'extract';
+    updateJob.step_label = 'Mengekstrak arsip kode aplikasi...';
+    updateJob.progress = 38;
     if (process.platform === 'win32') {
-      execSync(
-        `powershell -NoProfile -Command "Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force"`,
-        { stdio: 'pipe' }
+      await runCommandAsync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+        ],
+        { cwd: tmpDir, timeoutMs: 90_000, label: 'extract' }
       );
     } else {
-      execSync(`unzip -oq "${zipPath}" -d "${extractDir}"`, { stdio: 'pipe' });
+      await runCommandAsync('unzip', ['-oq', zipPath, '-d', extractDir], {
+        cwd: tmpDir,
+        timeoutMs: 90_000,
+        label: 'unzip',
+      });
     }
 
     const extractedRoots = fs.readdirSync(extractDir).filter((n) => fs.statSync(path.join(extractDir, n)).isDirectory());
     if (extractedRoots.length === 0) throw new Error('Arsip GitHub kosong.');
     const srcRoot = path.join(extractDir, extractedRoots[0]);
 
-    // Copy safe application paths only (NEVER touch data/, uploads/, node_modules/, .env)
+    // 4. Copy safe application files & detect package.json changes
+    updateJob.step = 'sync';
+    updateJob.step_label = 'Menyalin file aplikasi (data/, uploads/, .env tetap aman)...';
+    updateJob.progress = 50;
+
+    const prevServerPkgHash = sha256File(path.join(ROOT_DIR, 'package.json'));
+    const prevClientPkgHash = sha256File(path.join(ROOT_DIR, 'client', 'package.json'));
+
     const PROTECTED = new Set(['data', 'uploads', 'node_modules', '.git', 'backups', '.env']);
     let updatedCount = 0;
 
@@ -792,29 +959,190 @@ router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (re
       }
     }
     copySafe(srcRoot, ROOT_DIR);
+    updateJob.files_updated = updatedCount;
+    pushUpdateLog(`${updatedCount} file kode diperbarui (data/, uploads/, .env dilindungi).`);
 
-    // Clean temp
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    const newServerPkgHash = sha256File(path.join(ROOT_DIR, 'package.json'));
+    const newClientPkgHash = sha256File(path.join(ROOT_DIR, 'client', 'package.json'));
+    const needServerNpm =
+      forceNpmInstall ||
+      prevServerPkgHash !== newServerPkgHash ||
+      !fs.existsSync(path.join(ROOT_DIR, 'node_modules'));
+    const needClientNpm =
+      forceNpmInstall ||
+      prevClientPkgHash !== newClientPkgHash ||
+      !fs.existsSync(path.join(ROOT_DIR, 'client', 'node_modules'));
 
-    let buildOutput = '';
+    // 5. Run npm install automatically if package.json changed or requested (with timeout + non-interactive)
+    if (needServerNpm) {
+      updateJob.step = 'npm_server';
+      updateJob.step_label = 'Memperbarui dependensi npm backend (anti-stuck mode)...';
+      updateJob.progress = 62;
+      pushUpdateLog('Menjalankan npm install backend (--no-audit --no-fund --prefer-offline)...');
+      const serverArgs = ['install', '--no-audit', '--no-fund', '--prefer-offline', '--loglevel=error'];
+      if (process.env.NODE_ENV === 'production') serverArgs.push('--omit=dev');
+      await runCommandAsync('npm', serverArgs, { cwd: ROOT_DIR, timeoutMs: 300_000, label: 'npm-server' });
+      updateJob.npm_server_ran = true;
+      pushUpdateLog('Dependensi backend selesai diperbarui.');
+    } else {
+      pushUpdateLog('package.json backend tidak berubah — lewati npm install backend (lebih cepat).');
+    }
+
+    if (runBuild && needClientNpm) {
+      updateJob.step = 'npm_client';
+      updateJob.step_label = 'Memperbarui dependensi npm frontend...';
+      updateJob.progress = 72;
+      pushUpdateLog('Menjalankan npm install frontend (--no-audit --no-fund --prefer-offline)...');
+      await runCommandAsync(
+        'npm',
+        ['--prefix', 'client', 'install', '--no-audit', '--no-fund', '--prefer-offline', '--loglevel=error'],
+        { cwd: ROOT_DIR, timeoutMs: 300_000, label: 'npm-client' }
+      );
+      updateJob.npm_client_ran = true;
+      pushUpdateLog('Dependensi frontend selesai diperbarui.');
+    } else if (runBuild) {
+      pushUpdateLog('client/package.json tidak berubah — lewati npm install frontend.');
+    }
+
+    // 6. Build frontend production bundle
     if (runBuild) {
-      buildOutput = execSync('npm run build', { cwd: ROOT_DIR, encoding: 'utf8', stdio: 'pipe' });
+      updateJob.step = 'build';
+      updateJob.step_label = 'Membangun ulang tampilan produksi (npm run build)...';
+      updateJob.progress = 84;
+      pushUpdateLog('Menjalankan npm run build...');
+      await runCommandAsync('npm', ['run', 'build'], { cwd: ROOT_DIR, timeoutMs: 300_000, label: 'vite-build' });
+      updateJob.built = true;
+      pushUpdateLog('Build frontend selesai tanpa error.');
     }
 
     const nowIso = new Date().toISOString();
     setSetting('last_github_code_pull_at', nowIso);
 
-    res.json({
-      message: `Update aplikasi berhasil (${updatedCount} file diperbarui${runBuild ? ' & frontend selesai dibuild' : ''}). Restart START-SIPAL.bat jika ada perubahan server.`,
-      files_updated: updatedCount,
-      safety_backup: safety.filename,
-      built: runBuild,
-      build_tail: buildOutput ? buildOutput.slice(-300) : '',
-      pulled_at: nowIso,
+    // 7. Auto-restart server cleanly so new backend code takes effect immediately!
+    if (autoRestart && gracefulRestartHandler) {
+      updateJob.step = 'restart';
+      updateJob.step_label = 'Merestart layanan SIPAL AirNav secara otomatis...';
+      updateJob.progress = 96;
+      updateJob.status = 'restarting';
+      updateJob.will_restart = true;
+      updateJob.finished_at = nowIso;
+      updateJob.message = `Update selesai (${updatedCount} file diperbarui). Server sedang restart otomatis...`;
+      pushUpdateLog('Checkpoint SQLite & restart server dalam 2 detik...');
+
+      // Give frontend time to read the "restarting" status before exiting cleanly
+      setTimeout(() => {
+        gracefulRestartHandler('github-code-update');
+      }, 2000);
+    } else {
+      updateJob.step = 'done';
+      updateJob.step_label = 'Update selesai!';
+      updateJob.progress = 100;
+      updateJob.status = 'done';
+      updateJob.finished_at = nowIso;
+      updateJob.message = `Update aplikasi berhasil (${updatedCount} file diperbarui${runBuild ? ' & frontend selesai dibuild' : ''}).`;
+      pushUpdateLog('Update selesai sepenuhnya.');
+    }
+  } catch (err) {
+    updateJob.status = 'error';
+    updateJob.finished_at = new Date().toISOString();
+    updateJob.error = err.message || 'Gagal menjalankan update.';
+    updateJob.message = updateJob.error;
+    pushUpdateLog(`ERROR: ${updateJob.error}`);
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+// GET /api/backup/github/update-status (Poll live progress of background code update)
+router.get('/github/update-status', requireAuth, requireRole('hq_admin'), (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getUpdateJobPublic());
+});
+
+// POST /api/backup/github/pull-code (Start non-blocking anti-stuck code update from GitHub)
+router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (req, res) => {
+  try {
+    if (updateJob.status === 'running' || updateJob.status === 'restarting') {
+      return res.status(409).json({
+        error: 'Proses update aplikasi sedang berjalan. Tunggu hingga selesai.',
+        job: getUpdateJobPublic(),
+      });
+    }
+
+    const s = getSettingsMap();
+    if (!s.github_repo || !s.github_token) {
+      return res.status(400).json({ error: 'Lengkapi Repository dan Token GitHub terlebih dahulu.' });
+    }
+    const { owner, repo, full } = parseRepo(s.github_repo);
+    const branch = s.github_branch || 'main';
+    const runBuild = req.body?.run_build !== false;
+    const forceNpmInstall = Boolean(req.body?.force_npm_install);
+    const autoRestart = req.body?.auto_restart !== false;
+
+    // Reset job state & launch asynchronously (returns HTTP 202 immediately so Nginx never times out!)
+    updateJob.status = 'running';
+    updateJob.job_id = `upd-${Date.now()}`;
+    updateJob.step = 'backup';
+    updateJob.step_label = 'Memulai proses update aplikasi...';
+    updateJob.progress = 5;
+    updateJob.started_at = new Date().toISOString();
+    updateJob.finished_at = null;
+    updateJob.files_updated = 0;
+    updateJob.npm_server_ran = false;
+    updateJob.npm_client_ran = false;
+    updateJob.built = false;
+    updateJob.will_restart = autoRestart;
+    updateJob.safety_backup = null;
+    updateJob.message = 'Update dimulai di background...';
+    updateJob.error = null;
+    updateJob.logs = [];
+    pushUpdateLog(`Update diminta oleh ${req.user.full_name} (${full} @ ${branch}).`);
+
+    // Launch background job without blocking HTTP response
+    setImmediate(() => {
+      runCodeUpdateJob({
+        owner,
+        repo,
+        branch,
+        token: s.github_token,
+        repoFull: full,
+        userName: req.user.full_name,
+        runBuild,
+        forceNpmInstall,
+        autoRestart,
+      });
+    });
+
+    res.status(202).json({
+      started: true,
+      message: 'Proses update dimulai di background. Pantau progres secara real-time di layar.',
+      job: getUpdateJobPublic(),
     });
   } catch (err) {
-    res.status(400).json({ error: `Gagal update kode dari GitHub: ${err.message}` });
+    res.status(400).json({ error: `Gagal memulai update kode dari GitHub: ${err.message}` });
   }
+});
+
+// POST /api/backup/server/restart (Manual graceful server restart — systemd / START-SIPAL.bat auto-restarts)
+router.post('/server/restart', requireAuth, requireRole('hq_admin'), (req, res) => {
+  if (updateJob.status === 'running') {
+    return res.status(409).json({ error: 'Tidak dapat restart saat update aplikasi sedang berlangsung.' });
+  }
+  if (!gracefulRestartHandler) {
+    return res.status(501).json({ error: 'Handler restart otomatis tidak tersedia pada mode ini.' });
+  }
+  res.json({
+    restarting: true,
+    boot_id: currentBootId,
+    message: 'Server SIPAL AirNav sedang direstart secara aman. Halaman akan menyambung otomatis...',
+  });
+  setTimeout(() => {
+    gracefulRestartHandler('manual-admin-restart');
+  }, 800);
 });
 
 export default router;

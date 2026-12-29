@@ -17,6 +17,8 @@ import {
   AlertTriangle,
   Code2,
   ExternalLink,
+  Power,
+  Terminal,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -57,6 +59,27 @@ interface GhCommit {
   html_url: string;
 }
 
+interface UpdateJobStatus {
+  status: 'idle' | 'running' | 'restarting' | 'done' | 'error';
+  job_id: string | null;
+  step: string;
+  step_label: string;
+  progress: number;
+  started_at: string | null;
+  finished_at: string | null;
+  files_updated: number;
+  npm_server_ran: boolean;
+  npm_client_ran: boolean;
+  built: boolean;
+  will_restart: boolean;
+  safety_backup: string | null;
+  message: string;
+  error: string | null;
+  logs: string[];
+  boot_id: string;
+  platform: string;
+}
+
 export function BackupSyncPage() {
   const { isHqAdmin } = useAuth();
   const [status, setStatus] = useState<BackupStatus | null>(null);
@@ -78,6 +101,11 @@ export function BackupSyncPage() {
   // App Code sync options
   const [codeMessage, setCodeMessage] = useState('');
   const [autoBuild, setAutoBuild] = useState(true);
+  const [autoRestart, setAutoRestart] = useState(true);
+  const [forceNpmInstall, setForceNpmInstall] = useState(false);
+  const [updateJob, setUpdateJob] = useState<UpdateJobStatus | null>(null);
+  const [waitingReconnect, setWaitingReconnect] = useState(false);
+  const [prevBootId, setPrevBootId] = useState<string>('');
 
   // Local restore upload
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
@@ -121,14 +149,96 @@ export function BackupSyncPage() {
     }
   };
 
+  const loadUpdateJob = async () => {
+    try {
+      const job = await api.get<UpdateJobStatus>('/backup/github/update-status');
+      setUpdateJob(job);
+      if (job.boot_id && !prevBootId) setPrevBootId(job.boot_id);
+      return job;
+    } catch {
+      return null;
+    }
+  };
+
   useEffect(() => {
     if (isHqAdmin) {
       loadStatus();
       loadGhHistory();
+      loadUpdateJob();
     } else {
       setLoading(false);
     }
   }, [isHqAdmin]);
+
+  // Poll live progress while background code update is running
+  useEffect(() => {
+    if (!isHqAdmin) return;
+    if (!updateJob || (updateJob.status !== 'running' && updateJob.status !== 'restarting')) return;
+    if (waitingReconnect) return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const job = await api.get<UpdateJobStatus>('/backup/github/update-status');
+        setUpdateJob(job);
+        if (job.status === 'restarting') {
+          setPrevBootId(job.boot_id || prevBootId);
+          setWaitingReconnect(true);
+          setBusy('server-restarting');
+        } else if (job.status === 'done') {
+          setBusy('');
+          flash(job.message || 'Update aplikasi selesai.');
+          loadStatus();
+        } else if (job.status === 'error') {
+          setBusy('');
+          flash(job.error || 'Update aplikasi gagal.', true);
+        }
+      } catch {
+        // Server likely already restarting — switch to reconnect polling!
+        setWaitingReconnect(true);
+        setBusy('server-restarting');
+      }
+    }, 1500);
+
+    return () => window.clearInterval(timer);
+  }, [isHqAdmin, updateJob?.status, waitingReconnect, prevBootId]);
+
+  // Poll /api/health until the newly restarted Node.js process (new boot_id) comes online, then reload page!
+  useEffect(() => {
+    if (!waitingReconnect) return;
+    let cancelled = false;
+    let attempts = 0;
+
+    const timer = window.setInterval(async () => {
+      if (cancelled) return;
+      attempts += 1;
+      try {
+        const res = await fetch(`/api/health?_t=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.status === 'ok' && (!prevBootId || data.boot_id !== prevBootId || attempts >= 15)) {
+            window.clearInterval(timer);
+            setWaitingReconnect(false);
+            setBusy('');
+            flash('Server berhasil direstart dengan versi terbaru! Memuat ulang halaman...');
+            setTimeout(() => window.location.reload(), 900);
+          }
+        }
+      } catch {
+        // Still restarting, keep polling safely
+      }
+      if (attempts > 60) {
+        window.clearInterval(timer);
+        setWaitingReconnect(false);
+        setBusy('');
+        flash('Server belum merespons dalam 90 detik. Cek "systemctl status sipal-airnav" di console LXC.', true);
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [waitingReconnect, prevBootId]);
 
   if (!isHqAdmin) {
     return (
@@ -249,20 +359,51 @@ export function BackupSyncPage() {
   const handlePullCodeGh = async () => {
     if (
       !confirm(
-        `Tarik update kode aplikasi terbaru dari GitHub (${status.github.repo} @ ${status.github.branch})?\n\nDatabase lokal (data/) dan file lampiran (uploads/) TIDAK akan tertimpa.`
+        `Tarik update kode aplikasi terbaru dari GitHub (${status.github.repo} @ ${status.github.branch})?\n\n` +
+          `• Database lokal (data/), uploads/, dan .env TIDAK akan tertimpa.\n` +
+          `• npm install hanya dijalankan otomatis jika package.json berubah (timeout aman anti-stuck).\n` +
+          (autoRestart ? `• Layanan server akan otomatis restart setelah selesai & browser reload otomatis.` : '')
       )
     ) {
       return;
     }
     setBusy('gh-pull-code');
+    setMsg('');
+    setErr('');
     try {
-      const res = await api.post<any>('/backup/github/pull-code', { run_build: autoBuild });
-      flash(res.message);
-      await loadStatus();
+      const res = await api.post<{ started: boolean; message: string; job: UpdateJobStatus }>('/backup/github/pull-code', {
+        run_build: autoBuild,
+        auto_restart: autoRestart,
+        force_npm_install: forceNpmInstall,
+      });
+      if (res.job) {
+        setUpdateJob(res.job);
+        if (res.job.boot_id) setPrevBootId(res.job.boot_id);
+      }
     } catch (e: any) {
-      flash(e.message, true);
-    } finally {
       setBusy('');
+      flash(e.message, true);
+    }
+  };
+
+  const handleManualRestart = async () => {
+    if (
+      !confirm(
+        'Restart layanan SIPAL AirNav sekarang?\n\nDatabase SQLite akan di-checkpoint aman terlebih dahulu, lalu systemd / START-SIPAL.bat otomatis menyalakan server kembali dalam ~3 detik.'
+      )
+    ) {
+      return;
+    }
+    setBusy('server-restarting');
+    setErr('');
+    try {
+      const res = await api.post<{ restarting: boolean; boot_id: string; message: string }>('/backup/server/restart');
+      setPrevBootId(res.boot_id || prevBootId);
+      setWaitingReconnect(true);
+      flash(res.message);
+    } catch (e: any) {
+      setBusy('');
+      flash(e.message, true);
     }
   };
 
@@ -701,29 +842,97 @@ export function BackupSyncPage() {
               </div>
             </div>
 
-            <div className="mt-4 space-y-2.5">
+            <div className="mt-4 space-y-2">
               <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
                 <input type="checkbox" checked={autoBuild} onChange={(e) => setAutoBuild(e.target.checked)} />
                 Otomatis jalankan <code className="rounded bg-slate-100 px-1">npm run build</code> setelah unduh update
               </label>
-              <div className="rounded-xl bg-amber-50 p-3 text-[11px] text-amber-900">
-                Setelah update selesai, cukup restart <strong>START-SIPAL.bat</strong> agar perubahan backend terbaru ikut aktif.
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" checked={autoRestart} onChange={(e) => setAutoRestart(e.target.checked)} />
+                Otomatis restart layanan server &amp; reload halaman setelah selesai
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+                <input type="checkbox" checked={forceNpmInstall} onChange={(e) => setForceNpmInstall(e.target.checked)} />
+                Paksa <code className="rounded bg-slate-100 px-1">npm install</code> ulang (default: otomatis hanya jika <code className="rounded bg-slate-100 px-1">package.json</code> berubah)
+              </label>
+              <div className="rounded-xl bg-teal-50/80 p-3 text-[11px] text-teal-900">
+                <strong>Mode Anti-Stuck Aktif:</strong> Proses berjalan di background (bebas timeout Nginx), tiap langkah <code>npm</code>/<code>build</code> memiliki batas waktu otomatis, <code>data/</code>, <code>uploads/</code>, dan <code>.env</code> dilindungi penuh, serta server otomatis restart setelah build sukses.
               </div>
             </div>
+
+            {/* Live Progress & Terminal Log Box */}
+            {(waitingReconnect || (updateJob && updateJob.status !== 'idle')) && (
+              <div className="mt-4 rounded-xl border border-slate-200 bg-slate-950 p-3.5 text-slate-100">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 font-bold">
+                    <Terminal className="h-3.5 w-3.5 text-sky-400" />
+                    <span>
+                      {waitingReconnect
+                        ? 'Menunggu server selesai restart & aktif kembali...'
+                        : updateJob?.step_label || updateJob?.message || 'Status Update'}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-sky-300">
+                    {waitingReconnect ? '99%' : `${updateJob?.progress ?? 0}%`}
+                  </span>
+                </div>
+                <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full transition-all duration-500 ${
+                      updateJob?.status === 'error'
+                        ? 'bg-rose-500'
+                        : updateJob?.status === 'done'
+                          ? 'bg-emerald-500'
+                          : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${waitingReconnect ? 99 : (updateJob?.progress ?? 0)}%` }}
+                  />
+                </div>
+                {updateJob && updateJob.logs.length > 0 && (
+                  <pre className="mt-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-slate-300">
+                    {updateJob.logs.slice(-25).join('\n')}
+                  </pre>
+                )}
+              </div>
+            )}
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
               <span className="text-[11px] text-slate-500">
                 Update kode terakhir: <strong>{formatDateTime(status.github.last_code_pull_at)}</strong>
               </span>
-              <button
-                type="button"
-                disabled={Boolean(busy) || !status.github.repo || !status.github.has_token}
-                onClick={handlePullCodeGh}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-4 w-4 ${busy === 'gh-pull-code' ? 'animate-spin' : ''}`} />
-                {busy === 'gh-pull-code' ? 'Mengunduh & Build...' : 'Tarik Update Aplikasi Sekarang'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={Boolean(busy) || waitingReconnect || updateJob?.status === 'running'}
+                  onClick={handleManualRestart}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  title="Restart layanan server secara aman"
+                >
+                  <Power className="h-3.5 w-3.5 text-amber-600" />
+                  Restart Server
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    Boolean(busy) ||
+                    waitingReconnect ||
+                    updateJob?.status === 'running' ||
+                    !status.github.repo ||
+                    !status.github.has_token
+                  }
+                  onClick={handlePullCodeGh}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-4 w-4 ${busy === 'gh-pull-code' || updateJob?.status === 'running' || waitingReconnect ? 'animate-spin' : ''}`}
+                  />
+                  {waitingReconnect
+                    ? 'Menyambung Ulang Server...'
+                    : updateJob?.status === 'running'
+                      ? 'Sedang Memperbarui...'
+                      : 'Tarik Update Aplikasi Sekarang'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

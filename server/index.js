@@ -1,4 +1,5 @@
 import './env.js';
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { initDatabase, UPLOADS_DIR } from './db.js';
+import { db, initDatabase, UPLOADS_DIR } from './db.js';
 import authRoutes from './routes/auth.js';
 import branchesRoutes from './routes/branches.js';
 import dashboardRoutes from './routes/dashboard.js';
@@ -16,7 +17,10 @@ import partsRoutes from './routes/parts.js';
 import schedulesRoutes from './routes/schedules.js';
 import attachmentsRoutes from './routes/attachments.js';
 import reportsRoutes from './routes/reports.js';
-import backupRoutes from './routes/backup.js';
+import backupRoutes, { configureBackupServerRuntime } from './routes/backup.js';
+
+const BOOT_ID = crypto.randomBytes(6).toString('hex');
+const STARTED_AT = new Date().toISOString();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -66,7 +70,16 @@ app.use('/uploads', express.static(UPLOADS_DIR));
 
 // API routes
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', app: 'SIPAL AirNav', time: new Date().toISOString() });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    status: 'ok',
+    app: 'SIPAL AirNav',
+    boot_id: BOOT_ID,
+    started_at: STARTED_AT,
+    pid: process.pid,
+    platform: process.platform,
+    time: new Date().toISOString(),
+  });
 });
 
 app.use('/api/auth', authRoutes);
@@ -108,7 +121,7 @@ function getLanIps() {
   return ips;
 }
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`\n=======================================================`);
   console.log(`  SIPAL AirNav — Sistem Pemeliharaan Peralatan CNS-ATM`);
   console.log(`=======================================================`);
@@ -119,3 +132,25 @@ app.listen(PORT, HOST, () => {
   }
   console.log(`=======================================================\n`);
 });
+
+function gracefulShutdown(reason, exitCode = 0) {
+  console.log(`[SIPAL] Menghentikan server secara aman (${reason})...`);
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // ignore
+  }
+  server.close(() => {
+    process.exit(exitCode);
+  });
+  // Force exit if keep-alive sockets linger > 1.5s
+  setTimeout(() => process.exit(exitCode), 1500).unref();
+}
+
+configureBackupServerRuntime({
+  bootId: BOOT_ID,
+  onRestart: (reason) => gracefulShutdown(reason || 'restart', 75),
+});
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM', 0));
+process.on('SIGINT', () => gracefulShutdown('SIGINT', 0));

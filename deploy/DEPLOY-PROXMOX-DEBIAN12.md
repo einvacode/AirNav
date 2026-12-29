@@ -109,5 +109,10 @@ Akses aplikasi di browser melalui `http://<IP-LXC>` (port 80 lewat Nginx).
 3. **Backup otomatis sudah aktif**:
    - Hot backup SQLite harian otomatis tersimpan di `/opt/sipal-airnav/data/backups/daily-db/` (retensi 14 hari).
    - Aktifkan juga **Proxmox Backup Server (PBS) / Snapshot LXC** harian dan **Sync GitHub** dari dalam aplikasi.
-4. **Update Aplikasi di Masa Depan**:
-   - Bisa 1 klik dari menu **Backup & Sync GitHub → Tab Update Kode Aplikasi**, lalu jalankan `systemctl restart sipal-airnav` di konsol LXC.
+4. **Update Aplikasi Anti-Stuck di Masa Depan** (pilih salah satu):
+   - **Dari Web UI (1 Klik, Otomatis Restart & Reload Browser)**: Buka menu **Backup & Sync GitHub → Tab Update Kode Aplikasi → Tarik Update Aplikasi Sekarang**. Proses berjalan di background (bebas timeout Nginx), otomatis menjalankan `npm install` jika `package.json` berubah, mem-build ulang frontend, merestart service `sipal-airnav` via `systemd`, dan memuat ulang browser otomatis.
+   - **Dari Console LXC Debian 12 (1 Perintah CLI)**:
+     ```bash
+     sipal-update
+     ```
+     *(Gunakan `sipal-update --force-npm` jika ingin memaksa install ulang semua paket npm. Script otomatis membuat hot-backup SQLite, memasang lock `flock`, memberi timeout pada `wget`/`npm`/`build`, merestart `sipal-airnav` & reload `nginx`, lalu memverifikasi `/api/health`.)*

@@ -114,10 +114,18 @@ fi
 
 echo "==> [5/7] Install dependensi npm & build frontend produksi..."
 cd "$APP_DIR"
-npm install --omit=dev
-npm --prefix client install
-npm run build
+export CI=true
+export npm_config_audit=false
+export npm_config_fund=false
+export npm_config_update_notifier=false
+export npm_config_progress=false
+timeout 300 npm install --omit=dev --no-audit --no-fund --loglevel=error </dev/null
+timeout 300 npm --prefix client install --no-audit --no-fund --loglevel=error </dev/null
+timeout 300 npm run build </dev/null
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+chmod 600 "$APP_DIR/.env"
+chmod +x "$APP_DIR/deploy/update-debian12-lxc.sh" "$APP_DIR/deploy/install-debian12-lxc.sh"
+ln -sf "$APP_DIR/deploy/update-debian12-lxc.sh" /usr/local/bin/sipal-update
 
 echo "==> [6/7] Memasang service systemd & Nginx Reverse Proxy..."
 cp "$APP_DIR/deploy/sipal-airnav.service" /etc/systemd/system/sipal-airnav.service
@@ -146,12 +154,21 @@ fi
 CRONEOF
 chmod +x /etc/cron.daily/sipal-airnav-backup
 
+echo "==> Verifikasi layanan aktif..."
+for i in $(seq 1 20); do
+  if curl -fsS --max-time 2 http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
 IP_ADDR="$(hostname -I | awk '{print $1}')"
 echo ""
 echo "=================================================================="
 echo "  INSTALASI SIPAL AIRNAV DI DEBIAN 12 LXC SELESAI!"
 echo "=================================================================="
 echo "  URL Akses  : http://${IP_ADDR}"
+echo "  Update CLI : sipal-update   (anti-stuck + auto-restart)"
 echo "  Cek Status : systemctl status sipal-airnav"
 echo "  Cek Log    : journalctl -u sipal-airnav -f"
 echo "  Folder App : ${APP_DIR}"

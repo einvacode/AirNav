@@ -7,10 +7,15 @@ Type=simple
 User=sipal
 Group=sipal
 WorkingDirectory=/opt/sipal-airnav
+Environment=NODE_ENV=production
+Environment=CI=true
+Environment=NPM_CONFIG_CACHE=/home/sipal/.npm
 EnvironmentFile=/opt/sipal-airnav/.env
 ExecStart=/usr/bin/node /opt/sipal-airnav/server/index.js
 Restart=always
-RestartSec=5
+RestartSec=2
+TimeoutStopSec=15
+KillMode=mixed
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sipal-airnav
