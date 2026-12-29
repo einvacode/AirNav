@@ -16,7 +16,8 @@ import {
 } from '../components/MultiPartReplacementInput';
 
 export function SchedulesPage() {
-  const { canEdit, isAdmin, user } = useAuth();
+  const { canEdit, isAdmin, isHq, activeBranchId, user } = useAuth();
+  const showBranchBadge = isHq && activeBranchId === 'ALL';
   const [schedules, setSchedules] = useState<PmSchedule[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -323,7 +324,12 @@ export function SchedulesPage() {
                         </span>
                       </td>
                       <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {showBranchBadge && s.branch_code && (
+                            <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                              {s.branch_code}
+                            </span>
+                          )}
                           {s.equipment_category && <CategoryBadge category={s.equipment_category} />}
                           <Link
                             to={`/equipment/${s.equipment_id}`}

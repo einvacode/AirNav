@@ -4,6 +4,7 @@ import path from 'node:path';
 import multer from 'multer';
 import { db, UPLOADS_DIR } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
+import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 
 const router = express.Router();
 
@@ -24,8 +25,14 @@ const upload = multer({
 // GET /api/attachments?equipment_id=...&maintenance_id=...
 router.get('/', requireAuth, (req, res) => {
   const { equipment_id, maintenance_id } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
+
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
 
   if (equipment_id) {
     conditions.push('a.equipment_id = ?');
@@ -50,7 +57,7 @@ router.get('/', requireAuth, (req, res) => {
 });
 
 // POST /api/attachments
-router.post('/', requireAuth, requireRole('admin', 'technician'), upload.single('file'), (req, res) => {
+router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), upload.single('file'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ error: 'File lampiran wajib dipilih.' });
   }
@@ -58,6 +65,11 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), upload.single(
   if (!equipment_id) {
     fs.unlink(req.file.path, () => {});
     return res.status(400).json({ error: 'ID peralatan wajib diisi.' });
+  }
+  const eq = db.prepare('SELECT branch_id FROM equipment WHERE id = ?').get(Number(equipment_id));
+  if (!eq || !hasBranchAccess(req, eq.branch_id)) {
+    fs.unlink(req.file.path, () => {});
+    return res.status(403).json({ error: 'Tidak dapat mengunggah lampiran pada peralatan cabang lain.' });
   }
 
   const info = db.prepare(`
@@ -86,10 +98,13 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), upload.single(
 });
 
 // DELETE /api/attachments/:id
-router.delete('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM attachments WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT a.*, e.branch_id FROM attachments a JOIN equipment e ON e.id = a.equipment_id WHERE a.id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Lampiran tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus lampiran milik cabang lain.' });
+  }
 
   db.prepare('DELETE FROM attachments WHERE id = ?').run(id);
   const filePath = path.join(UPLOADS_DIR, existing.stored_name);

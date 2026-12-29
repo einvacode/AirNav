@@ -17,7 +17,8 @@ import {
 } from '../components/MultiPartReplacementInput';
 
 export function MaintenancePage() {
-  const { canEdit, isAdmin, user, settings } = useAuth();
+  const { canEdit, isAdmin, isHq, activeBranchId, user, settings } = useAuth();
+  const showBranchBadge = isHq && activeBranchId === 'ALL';
   const [logs, setLogs] = useState<MaintenanceLog[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -311,7 +312,12 @@ export function MaintenancePage() {
                           <p className="text-[10px] text-slate-500">{m.work_order_no || '-'}</p>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {showBranchBadge && m.branch_code && (
+                              <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                                {m.branch_code}
+                              </span>
+                            )}
                             {m.equipment_category && <CategoryBadge category={m.equipment_category} />}
                             <Link
                               to={`/equipment/${m.equipment_id}`}

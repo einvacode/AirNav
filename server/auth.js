@@ -1,7 +1,16 @@
 import crypto from 'node:crypto';
 
-const TOKEN_SECRET = process.env.SIPAL_SECRET || 'airnav-sipal-local-lan-secret-2026-change-in-prod';
+const DEFAULT_SECRET = 'airnav-sipal-local-lan-secret-2026-change-in-prod';
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+
+function getTokenSecret() {
+  return process.env.SIPAL_SECRET || DEFAULT_SECRET;
+}
+
+let liveUserLoader = null;
+export function registerUserLoader(fn) {
+  liveUserLoader = fn;
+}
 
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -26,7 +35,7 @@ export function signToken(payload) {
   };
   const encoded = Buffer.from(JSON.stringify(data)).toString('base64url');
   const sig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
+    .createHmac('sha256', getTokenSecret())
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${sig}`;
@@ -38,7 +47,7 @@ export function verifyToken(token) {
   if (parts.length !== 2) return null;
   const [encoded, sig] = parts;
   const expectedSig = crypto
-    .createHmac('sha256', TOKEN_SECRET)
+    .createHmac('sha256', getTokenSecret())
     .update(encoded)
     .digest('base64url');
   const sigBuf = Buffer.from(sig);
@@ -61,11 +70,20 @@ export function requireAuth(req, res, next) {
   if (!token && req.query && typeof req.query.token === 'string') {
     token = req.query.token;
   }
-  const user = verifyToken(token);
-  if (!user) {
+  const tokenPayload = verifyToken(token);
+  if (!tokenPayload) {
     return res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir. Silakan login kembali.' });
   }
-  req.user = user;
+  // Always hydrate fresh role, branch_id, and active status from SQLite so old JWTs & role changes stay in sync!
+  if (liveUserLoader) {
+    const liveUser = liveUserLoader(tokenPayload.id);
+    if (!liveUser || !liveUser.is_active) {
+      return res.status(401).json({ error: 'Akun tidak aktif atau tidak ditemukan. Silakan login kembali.' });
+    }
+    req.user = liveUser;
+  } else {
+    req.user = tokenPayload;
+  }
   next();
 }
 

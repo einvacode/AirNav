@@ -21,6 +21,7 @@ const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } });
 
 const TABLES_IN_ORDER = [
+  'branches',
   'users',
   'app_settings',
   'equipment',
@@ -276,7 +277,7 @@ async function ghGetFileUtf8({ owner, repo, ref, filePath, token }) {
 function collectAppSourceFiles() {
   const result = [];
   const IGNORE_DIRS = new Set(['node_modules', 'data', 'uploads', 'dist', '.git', '.vscode']);
-  const IGNORE_FILES = new Set(['package-lock.json']);
+  const IGNORE_FILES = new Set(['package-lock.json', '.env']);
 
   function walk(dir, relPrefix = '') {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -303,7 +304,7 @@ function collectAppSourceFiles() {
 // ==================== ROUTES ====================
 
 // GET /api/backup/status
-router.get('/status', requireAuth, requireRole('admin'), (req, res) => {
+router.get('/status', requireAuth, requireRole('hq_admin'), (req, res) => {
   const s = getSettingsMap();
   const backups = fs
     .readdirSync(BACKUPS_DIR)
@@ -350,7 +351,7 @@ router.get('/status', requireAuth, requireRole('admin'), (req, res) => {
 });
 
 // POST /api/backup/local/create (Create snapshot on server disk)
-router.post('/local/create', requireAuth, requireRole('admin'), (req, res) => {
+router.post('/local/create', requireAuth, requireRole('hq_admin'), (req, res) => {
   const { note = '' } = req.body || {};
   const snap = createSnapshotObject({ includeFiles: true, createdBy: req.user.full_name, note });
   const filename = `manual-backup-${formatStamp()}.json`;
@@ -359,7 +360,7 @@ router.post('/local/create', requireAuth, requireRole('admin'), (req, res) => {
 });
 
 // GET /api/backup/local/download (Download JSON backup immediately)
-router.get('/local/download', requireAuth, requireRole('admin'), (req, res) => {
+router.get('/local/download', requireAuth, requireRole('hq_admin'), (req, res) => {
   const includeFiles = req.query.include_files !== '0';
   const snap = createSnapshotObject({
     includeFiles,
@@ -373,7 +374,7 @@ router.get('/local/download', requireAuth, requireRole('admin'), (req, res) => {
 });
 
 // GET /api/backup/local/download-db (Download raw SQLite DB file)
-router.get('/local/download-db', requireAuth, requireRole('admin'), (req, res) => {
+router.get('/local/download-db', requireAuth, requireRole('hq_admin'), (req, res) => {
   try {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   } catch {}
@@ -382,7 +383,7 @@ router.get('/local/download-db', requireAuth, requireRole('admin'), (req, res) =
 });
 
 // GET /api/backup/local/file/:filename (Download specific saved local snapshot)
-router.get('/local/file/:filename', requireAuth, requireRole('admin'), (req, res) => {
+router.get('/local/file/:filename', requireAuth, requireRole('hq_admin'), (req, res) => {
   const safe = path.basename(req.params.filename);
   const fp = path.join(BACKUPS_DIR, safe);
   if (!fs.existsSync(fp)) return res.status(404).json({ error: 'File backup tidak ditemukan.' });
@@ -390,7 +391,7 @@ router.get('/local/file/:filename', requireAuth, requireRole('admin'), (req, res
 });
 
 // POST /api/backup/local/restore-file/:filename (Restore from saved server snapshot)
-router.post('/local/restore-file/:filename', requireAuth, requireRole('admin'), (req, res) => {
+router.post('/local/restore-file/:filename', requireAuth, requireRole('hq_admin'), (req, res) => {
   try {
     const safe = path.basename(req.params.filename);
     const fp = path.join(BACKUPS_DIR, safe);
@@ -404,7 +405,7 @@ router.post('/local/restore-file/:filename', requireAuth, requireRole('admin'), 
 });
 
 // DELETE /api/backup/local/file/:filename
-router.delete('/local/file/:filename', requireAuth, requireRole('admin'), (req, res) => {
+router.delete('/local/file/:filename', requireAuth, requireRole('hq_admin'), (req, res) => {
   const safe = path.basename(req.params.filename);
   const fp = path.join(BACKUPS_DIR, safe);
   if (fs.existsSync(fp)) fs.unlinkSync(fp);
@@ -412,7 +413,7 @@ router.delete('/local/file/:filename', requireAuth, requireRole('admin'), (req, 
 });
 
 // POST /api/backup/local/restore-upload (Upload .json backup file and restore)
-router.post('/local/restore-upload', requireAuth, requireRole('admin'), upload.single('file'), (req, res) => {
+router.post('/local/restore-upload', requireAuth, requireRole('hq_admin'), upload.single('file'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'File backup (.json) wajib dipilih.' });
     const text = req.file.buffer.toString('utf8');
@@ -427,7 +428,7 @@ router.post('/local/restore-upload', requireAuth, requireRole('admin'), upload.s
 // ==================== GITHUB CONFIG & SYNC ====================
 
 // PUT /api/backup/github/config
-router.put('/github/config', requireAuth, requireRole('admin'), (req, res) => {
+router.put('/github/config', requireAuth, requireRole('hq_admin'), (req, res) => {
   const { repo, branch = 'main', data_path = 'backups/sipal-airnav-latest.json', token } = req.body || {};
   try {
     if (repo) {
@@ -458,7 +459,7 @@ router.put('/github/config', requireAuth, requireRole('admin'), (req, res) => {
 });
 
 // POST /api/backup/github/test
-router.post('/github/test', requireAuth, requireRole('admin'), async (req, res) => {
+router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     const repoStr = req.body?.repo || s.github_repo;
@@ -492,7 +493,7 @@ router.post('/github/test', requireAuth, requireRole('admin'), async (req, res) 
 });
 
 // POST /api/backup/github/push-data (Backup DB + files to GitHub)
-router.post('/github/push-data', requireAuth, requireRole('admin'), async (req, res) => {
+router.post('/github/push-data', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     if (!s.github_repo || !s.github_token) {
@@ -557,7 +558,7 @@ router.post('/github/push-data', requireAuth, requireRole('admin'), async (req, 
 });
 
 // GET /api/backup/github/history (List commits for the backup file in GitHub)
-router.get('/github/history', requireAuth, requireRole('admin'), async (req, res) => {
+router.get('/github/history', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     if (!s.github_repo || !s.github_token) {
@@ -589,7 +590,7 @@ router.get('/github/history', requireAuth, requireRole('admin'), async (req, res
 });
 
 // POST /api/backup/github/pull-data (Restore data from GitHub latest or specific commit SHA)
-router.post('/github/pull-data', requireAuth, requireRole('admin'), async (req, res) => {
+router.post('/github/pull-data', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     if (!s.github_repo || !s.github_token) {
@@ -627,7 +628,7 @@ router.post('/github/pull-data', requireAuth, requireRole('admin'), async (req, 
 // ==================== GITHUB APP CODE PUSH & PULL (NO GIT CLI NEEDED!) ====================
 
 // POST /api/backup/github/push-code (Upload local application source code changes to GitHub!)
-router.post('/github/push-code', requireAuth, requireRole('admin'), async (req, res) => {
+router.post('/github/push-code', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     if (!s.github_repo || !s.github_token) {
@@ -723,7 +724,7 @@ router.post('/github/push-code', requireAuth, requireRole('admin'), async (req, 
 });
 
 // POST /api/backup/github/pull-code (Download latest app code zipball from GitHub, update source safely, rebuild!)
-router.post('/github/pull-code', requireAuth, requireRole('admin'), async (req, res) => {
+router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
     if (!s.github_repo || !s.github_token) {
@@ -771,8 +772,8 @@ router.post('/github/pull-code', requireAuth, requireRole('admin'), async (req, 
     if (extractedRoots.length === 0) throw new Error('Arsip GitHub kosong.');
     const srcRoot = path.join(extractDir, extractedRoots[0]);
 
-    // Copy safe application paths only (NEVER touch data/, uploads/, node_modules/)
-    const PROTECTED = new Set(['data', 'uploads', 'node_modules', '.git', 'backups']);
+    // Copy safe application paths only (NEVER touch data/, uploads/, node_modules/, .env)
+    const PROTECTED = new Set(['data', 'uploads', 'node_modules', '.git', 'backups', '.env']);
     let updatedCount = 0;
 
     function copySafe(fromDir, toDir) {

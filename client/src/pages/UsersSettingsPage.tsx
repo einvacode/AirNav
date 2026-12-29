@@ -21,7 +21,7 @@ import { ROLE_LABELS } from '../lib/constants';
 import { Modal } from '../components/Modal';
 
 export function UsersSettingsPage() {
-  const { user, isAdmin, settings, setSettings, refreshMe } = useAuth();
+  const { user, isHqAdmin, canManageUsers, branches, activeBranchId, settings, setSettings, refreshMe } = useAuth();
   const [users, setUsers] = useState<User[]>([]);
   const [userModal, setUserModal] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
@@ -54,12 +54,13 @@ export function UsersSettingsPage() {
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Create / Edit user form (Admin)
+  // Create / Edit user form (HQ Admin / Branch Admin)
   const [uForm, setUForm] = useState({
     username: '',
     full_name: '',
     nip: '',
     role: 'technician' as Role,
+    branch_id: '',
     unit: 'Teknik CNS-ATM',
     password: '',
   });
@@ -88,13 +89,14 @@ export function UsersSettingsPage() {
   }, [settings]);
 
   const loadUsers = () => {
-    if (!isAdmin) return;
-    api.get<User[]>('/auth/users').then(setUsers).catch(() => {});
+    if (!canManageUsers) return;
+    const qs = isHqAdmin && activeBranchId !== 'ALL' ? `?branch_id=${activeBranchId}` : '';
+    api.get<User[]>(`/auth/users${qs}`).then(setUsers).catch(() => {});
   };
 
   useEffect(() => {
     loadUsers();
-  }, [isAdmin]);
+  }, [canManageUsers, activeBranchId]);
 
   const flash = (msg: string, isErr = false) => {
     if (isErr) {
@@ -204,11 +206,15 @@ export function UsersSettingsPage() {
 
   const openCreateModal = () => {
     setEditingUser(null);
+    const defaultBranch = isHqAdmin
+      ? (activeBranchId !== 'ALL' ? activeBranchId : (branches[0] ? String(branches[0].id) : ''))
+      : (user?.branch_id ? String(user.branch_id) : '');
     setUForm({
       username: '',
       full_name: '',
       nip: '',
       role: 'technician',
+      branch_id: defaultBranch,
       unit: 'Teknik CNS-ATM',
       password: '',
     });
@@ -222,6 +228,7 @@ export function UsersSettingsPage() {
       full_name: u.full_name,
       nip: u.nip || '',
       role: u.role,
+      branch_id: u.branch_id ? String(u.branch_id) : '',
       unit: u.unit || '',
       password: '',
     });
@@ -231,12 +238,14 @@ export function UsersSettingsPage() {
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const isTargetHq = uForm.role === 'hq_admin' || uForm.role === 'hq_viewer';
       if (editingUser) {
         const payload: any = {
           username: uForm.username,
           full_name: uForm.full_name,
           nip: uForm.nip,
           role: uForm.role,
+          branch_id: isTargetHq ? null : (uForm.branch_id ? Number(uForm.branch_id) : null),
           unit: uForm.unit,
         };
         if (uForm.password.trim()) {
@@ -248,7 +257,10 @@ export function UsersSettingsPage() {
         }
         flash(`Data pengguna "${uForm.full_name}" berhasil diperbarui.`);
       } else {
-        await api.post('/auth/users', uForm);
+        await api.post('/auth/users', {
+          ...uForm,
+          branch_id: isTargetHq ? null : (uForm.branch_id ? Number(uForm.branch_id) : null),
+        });
         flash('Akun pengguna baru berhasil dibuat.');
       }
       setUserModal(false);
@@ -290,13 +302,15 @@ export function UsersSettingsPage() {
         </div>
       )}
 
-      {/* Admin: Users Management */}
-      {isAdmin && (
+      {/* HQ Admin / Branch Admin: Users Management */}
+      {canManageUsers && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Shield className="h-5 w-5 text-sky-700" />
-              <h2 className="text-base font-bold text-slate-900">Manajemen Pengguna Multi-User</h2>
+              <h2 className="text-base font-bold text-slate-900">
+                Manajemen Pengguna Multi-Tenant ({users.length} Akun)
+              </h2>
             </div>
             <button
               type="button"
@@ -313,7 +327,7 @@ export function UsersSettingsPage() {
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
                   <th className="px-4 py-2.5">Username</th>
                   <th className="px-4 py-2.5">Nama Lengkap &amp; NIP</th>
-                  <th className="px-4 py-2.5">Unit</th>
+                  <th className="px-4 py-2.5">Lokasi / Cabang</th>
                   <th className="px-4 py-2.5">Hak Akses</th>
                   <th className="px-4 py-2.5">Status</th>
                   <th className="px-4 py-2.5 text-right">Aksi</th>
@@ -325,12 +339,25 @@ export function UsersSettingsPage() {
                     <td className="px-4 py-3 font-mono font-bold text-slate-800">{u.username}</td>
                     <td className="px-4 py-3">
                       <p className="font-bold text-slate-800">{u.full_name}</p>
-                      <p className="font-mono text-[11px] text-slate-500">{u.nip || '—'}</p>
+                      <p className="font-mono text-[11px] text-slate-500">
+                        {u.nip || '—'} • {u.unit}
+                      </p>
                     </td>
-                    <td className="px-4 py-3 text-slate-600">{u.unit}</td>
+                    <td className="px-4 py-3">
+                      {u.branch_code ? (
+                        <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">
+                          <span className="font-mono text-[#0B2545]">{u.branch_code}</span>
+                          <span className="font-normal text-slate-500">{u.branch_name}</span>
+                        </span>
+                      ) : (
+                        <span className="rounded bg-[#0B2545] px-2 py-0.5 text-[10px] font-bold text-sky-300">
+                          🌐 KANTOR PUSAT
+                        </span>
+                      )}
+                    </td>
                     <td className="px-4 py-3">
                       <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-bold text-sky-700">
-                        {ROLE_LABELS[u.role]}
+                        {ROLE_LABELS[u.role] || u.role}
                       </span>
                     </td>
                     <td className="px-4 py-3">
@@ -492,7 +519,7 @@ export function UsersSettingsPage() {
                   <p className="text-xs font-bold text-slate-900">Logo Perusahaan / Instansi</p>
                   <p className="text-[11px] text-slate-500">Format PNG / JPG / WEBP / SVG (maks. 5 MB)</p>
                 </div>
-                {isAdmin && (
+                {isHqAdmin && (
                   <div className="flex flex-wrap gap-2">
                     <input
                       ref={logoInputRef}
@@ -547,7 +574,7 @@ export function UsersSettingsPage() {
                       <Download className="h-3.5 w-3.5" /> Buka Dokumen
                     </a>
                   )}
-                  {isAdmin && (
+                  {isHqAdmin && (
                     <>
                       <input
                         ref={docInputRef}
@@ -586,7 +613,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Perusahaan / Instansi</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.org_name}
                 onChange={(e) => setBranchForm({ ...branchForm, org_name: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
@@ -595,7 +622,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Cabang / Divisi</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.branch_name}
                 onChange={(e) => setBranchForm({ ...branchForm, branch_name: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
@@ -604,7 +631,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Lokasi ICAO / IATA</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.branch_code}
                 onChange={(e) => setBranchForm({ ...branchForm, branch_code: e.target.value })}
                 placeholder="WIII / CGK"
@@ -614,7 +641,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Telepon Kantor</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.company_phone}
                 onChange={(e) => setBranchForm({ ...branchForm, company_phone: e.target.value })}
                 placeholder="(021) 5591-5000"
@@ -624,7 +651,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Email Resmi</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 type="email"
                 value={branchForm.company_email}
                 onChange={(e) => setBranchForm({ ...branchForm, company_email: e.target.value })}
@@ -635,7 +662,7 @@ export function UsersSettingsPage() {
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Website</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.company_website}
                 onChange={(e) => setBranchForm({ ...branchForm, company_website: e.target.value })}
                 placeholder="https://www.airnavindonesia.co.id"
@@ -645,7 +672,7 @@ export function UsersSettingsPage() {
             <div className="sm:col-span-3">
               <label className="mb-1 block text-xs font-semibold text-slate-700">Alamat Kantor / Site</label>
               <input
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 value={branchForm.company_address}
                 onChange={(e) => setBranchForm({ ...branchForm, company_address: e.target.value })}
                 placeholder="Jl. Ir. H. Juanda No. 1, Tangerang, Banten"
@@ -655,7 +682,7 @@ export function UsersSettingsPage() {
             <div className="sm:col-span-3">
               <label className="mb-1 block text-xs font-semibold text-slate-700">Profil / Deskripsi Singkat Perusahaan &amp; Unit</label>
               <textarea
-                disabled={!isAdmin}
+                disabled={!isHqAdmin}
                 rows={3}
                 value={branchForm.company_profile}
                 onChange={(e) => setBranchForm({ ...branchForm, company_profile: e.target.value })}
@@ -663,7 +690,7 @@ export function UsersSettingsPage() {
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
               />
             </div>
-            {isAdmin && (
+            {isHqAdmin && (
               <div className="sm:col-span-3">
                 <button
                   type="submit"
@@ -728,12 +755,34 @@ export function UsersSettingsPage() {
                 onChange={(e) => setUForm({ ...uForm, role: e.target.value as Role })}
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs disabled:bg-slate-100"
               >
-                <option value="technician">Teknisi CNS-ATM (Input &amp; Edit)</option>
-                <option value="viewer">Viewer / Supervisor (Lihat &amp; Export)</option>
-                <option value="admin">Administrator (Penuh)</option>
+                {isHqAdmin && <option value="hq_admin">Super Admin Pusat (Semua Lokasi)</option>}
+                {isHqAdmin && <option value="hq_viewer">Monitoring / Pimpinan Pusat (Lihat Semua)</option>}
+                {isHqAdmin && <option value="branch_admin">Admin Teknik Cabang</option>}
+                <option value="branch_lead">Pimpinan Cabang (Monitor Cabang)</option>
+                <option value="technician">Teknisi Cabang (Input &amp; Edit)</option>
+                <option value="viewer">Viewer Cabang (Lihat &amp; Export)</option>
               </select>
             </div>
           </div>
+
+          {isHqAdmin && uForm.role !== 'hq_admin' && uForm.role !== 'hq_viewer' && (
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Penempatan Cabang / Lokasi *</label>
+              <select
+                required
+                value={uForm.branch_id}
+                onChange={(e) => setUForm({ ...uForm, branch_id: e.target.value })}
+                className="w-full rounded-lg border border-sky-200 bg-sky-50/40 px-3 py-2 text-xs font-semibold text-[#0B2545]"
+              >
+                <option value="">— Pilih Cabang / Lokasi —</option>
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    [{b.code}] {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">Unit Kerja</label>
             <input

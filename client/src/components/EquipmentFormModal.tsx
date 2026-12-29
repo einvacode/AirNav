@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Modal } from './Modal';
 import { api } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
 import type { Equipment, EquipmentCategory, EquipmentStatus } from '../types';
 
 interface Props {
@@ -11,6 +12,7 @@ interface Props {
 }
 
 const EMPTY_FORM = {
+  branch_id: '',
   code: '',
   name: '',
   category: 'COM' as EquipmentCategory,
@@ -37,6 +39,7 @@ const EMPTY_FORM = {
 };
 
 export function EquipmentFormModal({ open, onClose, editing, onSaved }: Props) {
+  const { isHqAdmin, branches, activeBranchId } = useAuth();
   const [form, setForm] = useState(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -46,6 +49,7 @@ export function EquipmentFormModal({ open, onClose, editing, onSaved }: Props) {
     setError('');
     if (editing) {
       setForm({
+        branch_id: editing.branch_id ? String(editing.branch_id) : '',
         code: editing.code || '',
         name: editing.name || '',
         category: editing.category || 'COM',
@@ -71,9 +75,12 @@ export function EquipmentFormModal({ open, onClose, editing, onSaved }: Props) {
         specs_notes: editing.specs_notes || '',
       });
     } else {
-      setForm(EMPTY_FORM);
+      setForm({
+        ...EMPTY_FORM,
+        branch_id: activeBranchId !== 'ALL' ? activeBranchId : (branches[0] ? String(branches[0].id) : ''),
+      });
     }
-  }, [open, editing]);
+  }, [open, editing, activeBranchId, branches]);
 
   const set = (k: keyof typeof EMPTY_FORM, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
@@ -84,6 +91,7 @@ export function EquipmentFormModal({ open, onClose, editing, onSaved }: Props) {
     try {
       const payload = {
         ...form,
+        branch_id: form.branch_id ? Number(form.branch_id) : undefined,
         purchase_price: Number(form.purchase_price) || 0,
         expected_life_years: Number(form.expected_life_years) || 10,
       };
@@ -120,6 +128,23 @@ export function EquipmentFormModal({ open, onClose, editing, onSaved }: Props) {
             1. Identitas &amp; Lokasi Peralatan
           </h4>
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+            {isHqAdmin && branches.length > 0 && (
+              <div className="sm:col-span-3">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Cabang / Lokasi Tenant *</label>
+                <select
+                  required
+                  value={form.branch_id}
+                  onChange={(e) => set('branch_id', e.target.value)}
+                  className="w-full rounded-lg border border-sky-200 bg-sky-50/40 px-3 py-2 text-xs font-semibold text-[#0B2545]"
+                >
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      [{b.code}] {b.name} {b.region ? `(${b.region})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Alat *</label>
               <input

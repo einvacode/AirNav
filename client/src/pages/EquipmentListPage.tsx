@@ -10,7 +10,8 @@ import { EquipmentFormModal } from '../components/EquipmentFormModal';
 import { Pagination } from '../components/Pagination';
 
 export function EquipmentListPage() {
-  const { canEdit, isAdmin } = useAuth();
+  const { canEdit, isAdmin, isHq, activeBranchId } = useAuth();
+  const showBranchCol = isHq && activeBranchId === 'ALL';
   const [searchParams, setSearchParams] = useSearchParams();
   const [items, setItems] = useState<Equipment[]>([]);
   const [total, setTotal] = useState(0);
@@ -200,7 +201,12 @@ export function EquipmentListPage() {
                 items.map((eq) => (
                   <tr key={eq.id} className="transition hover:bg-sky-50/40">
                     <td className="px-3 py-2">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {showBranchCol && eq.branch_code && (
+                          <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                            {eq.branch_code}
+                          </span>
+                        )}
                         <CategoryBadge category={eq.category} />
                         <Link
                           to={`/equipment/${eq.id}`}

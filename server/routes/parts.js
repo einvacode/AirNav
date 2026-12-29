@@ -2,26 +2,32 @@ import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { calcNextServiceDue, enrichDurability } from '../durability.js';
+import { hasBranchAccess, resolveBranchScope, resolveTargetBranchId } from '../tenant.js';
 
 const router = express.Router();
 
-// GET /api/parts (Spare part inventory with optional server-side pagination)
+// GET /api/parts (Tenant-scoped spare part inventory with optional server-side pagination)
 router.get('/', requireAuth, (req, res) => {
   const { search = '', category = '', low_stock = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
 
+  if (branchScope) {
+    conditions.push('sp.branch_id = ?');
+    params.push(branchScope);
+  }
   if (search) {
-    conditions.push('(part_code LIKE ? OR part_number LIKE ? OR name LIKE ? OR brand LIKE ? OR compatible_equipment LIKE ? OR storage_location LIKE ?)');
+    conditions.push('(sp.part_code LIKE ? OR sp.part_number LIKE ? OR sp.name LIKE ? OR sp.brand LIKE ? OR sp.compatible_equipment LIKE ? OR sp.storage_location LIKE ?)');
     const q = `%${search}%`;
     params.push(q, q, q, q, q, q);
   }
   if (category && category !== 'ALL') {
-    conditions.push('category = ?');
+    conditions.push('sp.category = ?');
     params.push(category);
   }
   if (low_stock === '1' || low_stock === 'true') {
-    conditions.push('stock_qty <= min_stock');
+    conditions.push('sp.stock_qty <= sp.min_stock');
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -31,13 +37,16 @@ router.get('/', requireAuth, (req, res) => {
   const offset = (pageNum - 1) * limitNum;
 
   const total = db.prepare(`SELECT COUNT(*) AS c FROM spare_parts sp ${where}`).get(...params).c;
-  const lowTotal = db.prepare('SELECT COUNT(*) AS c FROM spare_parts WHERE stock_qty <= min_stock').get().c;
+  const lowTotal = branchScope
+    ? db.prepare('SELECT COUNT(*) AS c FROM spare_parts WHERE branch_id = ? AND stock_qty <= min_stock').get(branchScope).c
+    : db.prepare('SELECT COUNT(*) AS c FROM spare_parts WHERE stock_qty <= min_stock').get().c;
 
   const baseSql = `
-    SELECT sp.*
+    SELECT sp.*, b.code AS branch_code, b.name AS branch_name
     FROM spare_parts sp
+    LEFT JOIN branches b ON b.id = sp.branch_id
     ${where}
-    ORDER BY (CASE WHEN stock_qty <= min_stock THEN 0 ELSE 1 END), sp.category ASC, sp.part_code ASC
+    ORDER BY (CASE WHEN sp.stock_qty <= sp.min_stock THEN 0 ELSE 1 END), sp.category ASC, sp.part_code ASC
   `;
   const rows = isPaginated
     ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
@@ -57,21 +66,27 @@ router.get('/', requireAuth, (req, res) => {
 });
 
 // POST /api/parts (Create spare part)
-router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const b = req.body || {};
   if (!b.part_code || !b.part_number || !b.name) {
     return res.status(400).json({ error: 'Kode part, Part Number, dan nama suku cadang wajib diisi.' });
+  }
+  let targetBranchId = resolveTargetBranchId(req, b.branch_id);
+  if (!targetBranchId) {
+    const first = db.prepare('SELECT id FROM branches ORDER BY id ASC LIMIT 1').get();
+    targetBranchId = first ? first.id : null;
   }
   try {
     db.exec('BEGIN');
     const stockQty = Math.max(0, Number(b.stock_qty) || 0);
     const info = db.prepare(`
       INSERT INTO spare_parts (
-        part_code, part_number, name, category, brand, compatible_equipment,
+        branch_id, part_code, part_number, name, category, brand, compatible_equipment,
         storage_location, stock_qty, min_stock, unit, unit_price,
         expected_life_days, reminder_before_days, durability_notes, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
+      targetBranchId,
       String(b.part_code).trim().toUpperCase(),
       String(b.part_number).trim(),
       String(b.name).trim(),
@@ -107,10 +122,13 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
 });
 
 // PUT /api/parts/:id
-router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Spare part tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengubah stok milik cabang lain.' });
+  }
 
   const b = req.body || {};
   try {
@@ -149,10 +167,13 @@ router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) =
 });
 
 // POST /api/parts/:id/stock (Restock / Adjust stock)
-router.post('/:id/stock', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/:id/stock', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
   const sp = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id);
   if (!sp) return res.status(404).json({ error: 'Spare part tidak ditemukan.' });
+  if (!hasBranchAccess(req, sp.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengubah stok milik cabang lain.' });
+  }
 
   const { movement_type = 'IN', quantity, notes = '' } = req.body || {};
   const qty = Number(quantity);
@@ -196,19 +217,30 @@ router.get('/:id/movements', requireAuth, (req, res) => {
 });
 
 // DELETE /api/parts/:id
-router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const info = db.prepare('DELETE FROM spare_parts WHERE id = ?').run(Number(req.params.id));
-  if (info.changes === 0) return res.status(404).json({ error: 'Spare part tidak ditemukan.' });
+router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT branch_id FROM spare_parts WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Spare part tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus spare part milik cabang lain.' });
+  }
+  db.prepare('DELETE FROM spare_parts WHERE id = ?').run(id);
   res.json({ message: 'Spare part berhasil dihapus.' });
 });
 
 // ================= PART REPLACEMENTS =================
 
-// GET /api/parts/replacements/list (Supports server-side pagination)
+// GET /api/parts/replacements/list (Tenant-scoped + server-side pagination)
 router.get('/replacements/list', requireAuth, (req, res) => {
   const { search = '', equipment_id = '', reason = '', date_from = '', date_to = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
+
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
 
   if (search) {
     conditions.push('(r.part_name LIKE ? OR r.part_brand LIKE ? OR r.part_number LIKE ? OR r.old_serial_number LIKE ? OR r.new_serial_number LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
@@ -251,10 +283,13 @@ router.get('/replacements/list', requireAuth, (req, res) => {
       e.code AS equipment_code,
       e.name AS equipment_name,
       e.category AS equipment_category,
+      b.code AS branch_code,
+      b.name AS branch_name,
       sp.part_code AS spare_part_code,
       m.work_order_no AS maintenance_wo
     FROM part_replacements r
     JOIN equipment e ON e.id = r.equipment_id
+    LEFT JOIN branches b ON b.id = e.branch_id
     LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
     LEFT JOIN maintenance_logs m ON m.id = r.maintenance_id
     ${where}
@@ -278,12 +313,17 @@ router.get('/replacements/list', requireAuth, (req, res) => {
   res.json(rows);
 });
 
-// GET /api/parts/durability/reminders (SQL-filtered + paginated for thousands of tracked parts)
+// GET /api/parts/durability/reminders (Tenant-scoped + SQL-filtered + paginated)
 router.get('/durability/reminders', requireAuth, (req, res) => {
   const { status = 'ALL', equipment_id = '', search = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = ['r.is_active_installed = 1', 'r.expected_life_days > 0', 'r.next_service_due IS NOT NULL'];
   const params = [];
 
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
   if (equipment_id) {
     conditions.push('r.equipment_id = ?');
     params.push(Number(equipment_id));
@@ -312,12 +352,20 @@ router.get('/durability/reminders', requireAuth, (req, res) => {
     ${where}
   `).get(...params).c;
 
-  const alertTotal = db.prepare(`
-    SELECT COUNT(*) AS c
-    FROM part_replacements r
-    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
-      AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
-  `).get().c;
+  const alertTotal = branchScope
+    ? db.prepare(`
+        SELECT COUNT(*) AS c
+        FROM part_replacements r
+        JOIN equipment e ON e.id = r.equipment_id
+        WHERE e.branch_id = ? AND r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
+          AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
+      `).get(branchScope).c
+    : db.prepare(`
+        SELECT COUNT(*) AS c
+        FROM part_replacements r
+        WHERE r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
+          AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
+      `).get().c;
 
   const baseSql = `
     SELECT
@@ -326,9 +374,12 @@ router.get('/durability/reminders', requireAuth, (req, res) => {
       e.name AS equipment_name,
       e.category AS equipment_category,
       e.location AS equipment_location,
+      b.code AS branch_code,
+      b.name AS branch_name,
       sp.part_code AS spare_part_code
     FROM part_replacements r
     JOIN equipment e ON e.id = r.equipment_id
+    LEFT JOIN branches b ON b.id = e.branch_id
     LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
     ${where}
     ORDER BY r.next_service_due ASC
@@ -353,7 +404,7 @@ router.get('/durability/reminders', requireAuth, (req, res) => {
 });
 
 // POST /api/parts/replacements
-router.post('/replacements', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/replacements', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const b = req.body || {};
   if (!b.equipment_id || !b.replacement_date || (!b.part_name && !b.spare_part_id)) {
     return res.status(400).json({ error: 'Alat, tanggal ganti, dan nama part/suku cadang wajib diisi.' });
@@ -361,6 +412,9 @@ router.post('/replacements', requireAuth, requireRole('admin', 'technician'), (r
 
   const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(b.equipment_id));
   if (!eq) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, eq.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mencatat pergantian part pada peralatan milik cabang lain.' });
+  }
 
   const qty = Math.max(1, Number(b.quantity) || 1);
   const sparePartId = b.spare_part_id ? Number(b.spare_part_id) : null;
@@ -459,11 +513,14 @@ router.post('/replacements', requireAuth, requireRole('admin', 'technician'), (r
   }
 });
 
-// PUT /api/parts/replacements/:id (Update durability settings or mark retired/replaced)
-router.put('/replacements/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+// PUT /api/parts/replacements/:id
+router.put('/replacements/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM part_replacements WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT r.*, e.branch_id FROM part_replacements r JOIN equipment e ON e.id = r.equipment_id WHERE r.id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Catatan part tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengubah catatan milik cabang lain.' });
+  }
 
   const b = req.body || {};
   const expectedLife = b.expected_life_days !== undefined ? Math.max(0, Number(b.expected_life_days) || 0) : (existing.expected_life_days || 0);
@@ -497,9 +554,14 @@ router.put('/replacements/:id', requireAuth, requireRole('admin', 'technician'),
 });
 
 // DELETE /api/parts/replacements/:id
-router.delete('/replacements/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const info = db.prepare('DELETE FROM part_replacements WHERE id = ?').run(Number(req.params.id));
-  if (info.changes === 0) return res.status(404).json({ error: 'Riwayat pergantian part tidak ditemukan.' });
+router.delete('/replacements/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT r.id, e.branch_id FROM part_replacements r JOIN equipment e ON e.id = r.equipment_id WHERE r.id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Riwayat pergantian part tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus riwayat milik cabang lain.' });
+  }
+  db.prepare('DELETE FROM part_replacements WHERE id = ?').run(id);
   res.json({ message: 'Riwayat pergantian part berhasil dihapus.' });
 });
 

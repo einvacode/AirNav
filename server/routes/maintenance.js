@@ -2,6 +2,7 @@ import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { calcNextServiceDue } from '../durability.js';
+import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 
 const router = express.Router();
 
@@ -11,11 +12,17 @@ function addDaysStr(dateStr, days) {
   return d.toISOString().slice(0, 10);
 }
 
-// GET /api/maintenance (Supports fast server-side pagination)
+// GET /api/maintenance (Tenant-scoped + server-side pagination)
 router.get('/', requireAuth, (req, res) => {
   const { search = '', type = '', category = '', equipment_id = '', date_from = '', date_to = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
+
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
 
   if (search) {
     conditions.push('(m.title LIKE ? OR m.work_order_no LIKE ? OR m.actions_taken LIKE ? OR m.technician_name LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
@@ -62,9 +69,12 @@ router.get('/', requireAuth, (req, res) => {
       e.code AS equipment_code,
       e.name AS equipment_name,
       e.category AS equipment_category,
-      e.location AS equipment_location
+      e.location AS equipment_location,
+      b.code AS branch_code,
+      b.name AS branch_name
     FROM maintenance_logs m
     JOIN equipment e ON e.id = m.equipment_id
+    LEFT JOIN branches b ON b.id = e.branch_id
     ${where}
     ORDER BY m.start_date DESC, m.id DESC
   `;
@@ -109,7 +119,7 @@ router.get('/', requireAuth, (req, res) => {
 });
 
 // POST /api/maintenance
-router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const b = req.body || {};
   if (!b.equipment_id || !b.type || !b.title || !b.start_date || !b.actions_taken) {
     return res.status(400).json({ error: 'Alat, jenis, judul, tanggal mulai, dan tindakan pemeliharaan wajib diisi.' });
@@ -117,6 +127,9 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
 
   const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(b.equipment_id));
   if (!eq) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, eq.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mencatat pemeliharaan pada peralatan milik cabang lain.' });
+  }
 
   const workOrderNo = b.work_order_no?.trim() || `WO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
   const technicianName = b.technician_name?.trim() || req.user.full_name;
@@ -269,10 +282,15 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
 });
 
 // PUT /api/maintenance/:id
-router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM maintenance_logs WHERE id = ?').get(id);
+  const existing = db.prepare(`
+    SELECT m.*, e.branch_id FROM maintenance_logs m JOIN equipment e ON e.id = m.equipment_id WHERE m.id = ?
+  `).get(id);
   if (!existing) return res.status(404).json({ error: 'Log pemeliharaan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengubah log milik cabang lain.' });
+  }
 
   const b = req.body || {};
   db.prepare(`
@@ -317,9 +335,16 @@ router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) =
 });
 
 // DELETE /api/maintenance/:id
-router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const info = db.prepare('DELETE FROM maintenance_logs WHERE id = ?').run(Number(req.params.id));
-  if (info.changes === 0) return res.status(404).json({ error: 'Log pemeliharaan tidak ditemukan.' });
+router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare(`
+    SELECT m.id, e.branch_id FROM maintenance_logs m JOIN equipment e ON e.id = m.equipment_id WHERE m.id = ?
+  `).get(id);
+  if (!existing) return res.status(404).json({ error: 'Log pemeliharaan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus log milik cabang lain.' });
+  }
+  db.prepare('DELETE FROM maintenance_logs WHERE id = ?').run(id);
   res.json({ message: 'Log pemeliharaan berhasil dihapus.' });
 });
 

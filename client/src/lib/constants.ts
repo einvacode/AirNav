@@ -125,9 +125,12 @@ export const DOC_TYPE_LABELS: Record<DocType, string> = {
 };
 
 export const ROLE_LABELS: Record<Role, string> = {
-  admin: 'Administrator',
-  technician: 'Teknisi CNS-ATM',
-  viewer: 'Supervisor / Viewer',
+  hq_admin: 'Super Admin Pusat',
+  hq_viewer: 'Monitoring / Pimpinan Pusat',
+  branch_admin: 'Admin Teknik Cabang',
+  branch_lead: 'Pimpinan Cabang',
+  technician: 'Teknisi Cabang',
+  viewer: 'Viewer Cabang',
 };
 
 export function formatDate(val: string | null | undefined): string {

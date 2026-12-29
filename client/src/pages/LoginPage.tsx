@@ -4,8 +4,8 @@ import { useAuth } from '../context/AuthContext';
 
 export function LoginPage() {
   const { login, settings } = useAuth();
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin123');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -171,29 +171,34 @@ export function LoginPage() {
             </button>
           </form>
 
-          {/* Default Accounts Helper */}
-          <div className="mt-7 rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <p className="mb-2.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Akun Bawaan (Klik untuk Isi Otomatis)
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                { label: 'Admin', u: 'admin', p: 'admin123' },
-                { label: 'Teknisi', u: 'teknisi', p: 'teknisi123' },
-                { label: 'Viewer', u: 'viewer', p: 'viewer123' },
-              ].map((acc) => (
-                <button
-                  key={acc.u}
-                  type="button"
-                  onClick={() => quickFill(acc.u, acc.p)}
-                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-left transition hover:border-sky-400 hover:bg-sky-50/50"
-                >
-                  <p className="text-xs font-bold text-slate-800">{acc.label}</p>
-                  <p className="font-mono text-[10px] text-slate-500">{acc.u}</p>
-                </button>
-              ))}
+          {/* Default Multi-Tenant Accounts Helper (automatically hidden when HIDE_DEMO_ACCOUNTS=true) */}
+          {!settings.hide_demo_accounts && (
+            <div className="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+              <p className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Akun Demo Multi-Tenant (Klik untuk Isi Otomatis)
+              </p>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                {[
+                  { label: 'Admin Pusat', sub: 'Semua Lokasi', u: 'admin', p: 'admin123' },
+                  { label: 'Monitor Pusat', sub: 'HQ Viewer', u: 'pusat', p: 'pusat123' },
+                  { label: 'Pimpinan SUB', sub: 'Cabang WARR', u: 'pimpinan_sub', p: 'pimpinan123' },
+                  { label: 'Admin CGK', sub: 'Cabang WIII', u: 'admin_cgk', p: 'cabang123' },
+                  { label: 'Teknisi CGK', sub: 'Cabang WIII', u: 'teknisi', p: 'teknisi123' },
+                  { label: 'Teknisi SUB', sub: 'Cabang WARR', u: 'teknisi_sub', p: 'teknisi123' },
+                ].map((acc) => (
+                  <button
+                    key={acc.u}
+                    type="button"
+                    onClick={() => quickFill(acc.u, acc.p)}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left transition hover:border-sky-400 hover:bg-sky-50/50"
+                  >
+                    <p className="text-[11px] font-bold text-slate-800">{acc.label}</p>
+                    <p className="text-[10px] text-sky-700">{acc.sub}</p>
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

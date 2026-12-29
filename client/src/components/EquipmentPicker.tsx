@@ -128,6 +128,11 @@ export function EquipmentPicker({
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
+                    {opt.branch_code && (
+                      <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[9px] font-bold text-sky-300">
+                        {opt.branch_code}
+                      </span>
+                    )}
                     <CategoryBadge category={opt.category} />
                     <span className="font-mono font-bold text-[#0B2545]">{opt.code}</span>
                     <span className="truncate font-semibold text-slate-800">{opt.name}</span>

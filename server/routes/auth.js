@@ -4,6 +4,7 @@ import path from 'node:path';
 import multer from 'multer';
 import { db, UPLOADS_DIR } from '../db.js';
 import { hashPassword, verifyPassword, signToken, requireAuth, requireRole } from '../auth.js';
+import { ALL_ROLES, BRANCH_ROLES, isHqRole } from '../tenant.js';
 
 const router = express.Router();
 
@@ -50,7 +51,32 @@ function getPublicSettings() {
   for (const k of PUBLIC_SETTING_KEYS) {
     if (map[k] !== undefined) result[k] = map[k];
   }
+  result.hide_demo_accounts =
+    process.env.HIDE_DEMO_ACCOUNTS === 'true' ||
+    process.env.HIDE_DEMO_ACCOUNTS === '1';
   return result;
+}
+
+// Simple in-memory login rate limiter (15 failed attempts per IP per 15 min)
+const loginAttempts = new Map();
+function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now > rec.resetAt) return { blocked: false };
+  if (rec.count >= 15) return { blocked: true, retryMinutes: Math.ceil((rec.resetAt - now) / 60000) };
+  return { blocked: false };
+}
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now > rec.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    rec.count += 1;
+  }
+}
+function clearLoginFailures(ip) {
+  loginAttempts.delete(ip);
 }
 
 // GET /api/auth/public-profile (Unauthenticated: for Login screen logo & company identity)
@@ -58,41 +84,74 @@ router.get('/public-profile', (req, res) => {
   res.json(getPublicSettings());
 });
 
+function hydrateUser(userRow) {
+  let branch_code = null;
+  let branch_name = null;
+  let branch_region = null;
+  if (userRow.branch_id) {
+    const br = db.prepare('SELECT code, name, region FROM branches WHERE id = ?').get(userRow.branch_id);
+    if (br) {
+      branch_code = br.code;
+      branch_name = br.name;
+      branch_region = br.region;
+    }
+  }
+  return {
+    id: userRow.id,
+    username: userRow.username,
+    full_name: userRow.full_name,
+    nip: userRow.nip,
+    role: userRow.role,
+    branch_id: userRow.branch_id ?? null,
+    branch_code,
+    branch_name,
+    branch_region,
+    is_hq: isHqRole(userRow.role),
+    unit: userRow.unit,
+    is_active: userRow.is_active,
+    created_at: userRow.created_at,
+  };
+}
+
 // POST /api/auth/login
 router.post('/login', (req, res) => {
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+  const rl = checkLoginRateLimit(ip);
+  if (rl.blocked) {
+    return res.status(429).json({
+      error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${rl.retryMinutes} menit.`,
+    });
+  }
+
   const { username, password } = req.body || {};
   if (!username || !password) {
     return res.status(400).json({ error: 'Username dan password wajib diisi.' });
   }
-  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim());
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim().toLowerCase());
   if (!user || !user.is_active) {
+    recordLoginFailure(ip);
     return res.status(401).json({ error: 'Username tidak ditemukan atau akun dinonaktifkan.' });
   }
   if (!verifyPassword(password, user.password_hash)) {
+    recordLoginFailure(ip);
     return res.status(401).json({ error: 'Password salah.' });
   }
-  const payload = {
-    id: user.id,
-    username: user.username,
-    full_name: user.full_name,
-    nip: user.nip,
-    role: user.role,
-    unit: user.unit,
-  };
+  clearLoginFailures(ip);
+  const payload = hydrateUser(user);
   const token = signToken(payload);
   res.json({ token, user: payload });
 });
 
 // GET /api/auth/me
 router.get('/me', requireAuth, (req, res) => {
-  const user = db
-    .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+  const userRow = db
+    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
     .get(req.user.id);
-  if (!user || !user.is_active) {
+  if (!userRow || !userRow.is_active) {
     return res.status(401).json({ error: 'Akun tidak aktif.' });
   }
   const settings = getPublicSettings();
-  res.json({ user, settings });
+  res.json({ user: hydrateUser(userRow), settings });
 });
 
 // PUT /api/auth/profile (Self edit full_name, nip, unit)
@@ -131,31 +190,63 @@ router.post('/change-password', requireAuth, (req, res) => {
   res.json({ message: 'Password berhasil diperbarui.' });
 });
 
-// GET /api/auth/users (Admin only)
-router.get('/users', requireAuth, requireRole('admin'), (req, res) => {
-  const users = db
-    .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users ORDER BY id ASC')
-    .all();
+// GET /api/auth/users (HQ Admin: all or filtered by branch; Branch Admin: own branch only)
+router.get('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const isHq = req.user.role === 'hq_admin';
+  const filterBranch = isHq ? (req.query.branch_id && req.query.branch_id !== 'ALL' ? Number(req.query.branch_id) : null) : Number(req.user.branch_id);
+
+  const where = filterBranch ? 'WHERE u.branch_id = ?' : '';
+  const params = filterBranch ? [filterBranch] : [];
+
+  const users = db.prepare(`
+    SELECT u.id, u.username, u.full_name, u.nip, u.role, u.branch_id, u.unit, u.is_active, u.created_at,
+           b.code AS branch_code, b.name AS branch_name
+    FROM users u
+    LEFT JOIN branches b ON b.id = u.branch_id
+    ${where}
+    ORDER BY (CASE WHEN u.branch_id IS NULL THEN 0 ELSE 1 END), b.code ASC, u.id ASC
+  `).all(...params);
   res.json(users);
 });
 
-// POST /api/auth/users (Admin only)
-router.post('/users', requireAuth, requireRole('admin'), (req, res) => {
-  const { username, full_name, nip = '', role = 'technician', unit = 'Teknik CNS-ATM', password } = req.body || {};
+// POST /api/auth/users (HQ Admin or Branch Admin)
+router.post('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const { username, full_name, nip = '', role = 'technician', branch_id, unit = 'Teknik CNS-ATM', password } = req.body || {};
   if (!username || !full_name || !password || password.length < 6) {
     return res.status(400).json({ error: 'Username, nama lengkap, dan password (min. 6 karakter) wajib diisi.' });
   }
-  if (!['admin', 'technician', 'viewer'].includes(role)) {
+  if (!ALL_ROLES.includes(role)) {
     return res.status(400).json({ error: 'Role tidak valid.' });
   }
+
+  let targetBranchId = null;
+  if (req.user.role === 'branch_admin') {
+    if (!BRANCH_ROLES.includes(role) || role === 'branch_admin') {
+      if (role !== 'branch_lead' && role !== 'technician' && role !== 'viewer') {
+        return res.status(403).json({ error: 'Admin Cabang hanya dapat membuat akun Pimpinan Cabang, Teknisi, atau Viewer di cabangnya.' });
+      }
+    }
+    targetBranchId = Number(req.user.branch_id);
+  } else {
+    // HQ Admin
+    if (isHqRole(role)) {
+      targetBranchId = null;
+    } else {
+      targetBranchId = Number(branch_id) || null;
+      if (!targetBranchId) {
+        return res.status(400).json({ error: 'Akun tingkat cabang wajib memilih Lokasi / Cabang.' });
+      }
+    }
+  }
+
   try {
     const info = db
-      .prepare('INSERT INTO users (username, full_name, nip, role, unit, password_hash) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(username.trim().toLowerCase(), full_name.trim(), nip.trim(), role, unit.trim(), hashPassword(password));
+      .prepare('INSERT INTO users (username, full_name, nip, role, branch_id, unit, password_hash) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(username.trim().toLowerCase(), full_name.trim(), nip.trim(), role, targetBranchId, unit.trim(), hashPassword(password));
     const created = db
-      .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
       .get(info.lastInsertRowid);
-    res.status(201).json(created);
+    res.status(201).json(hydrateUser(created));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'Username sudah digunakan.' });
@@ -164,22 +255,45 @@ router.post('/users', requireAuth, requireRole('admin'), (req, res) => {
   }
 });
 
-// PUT /api/auth/users/:id (Admin only)
-router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
+// PUT /api/auth/users/:id (HQ Admin or Branch Admin for own branch users)
+router.put('/users/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
 
-  const { username, full_name, nip, role, unit, is_active, password } = req.body || {};
+  if (req.user.role === 'branch_admin') {
+    if (Number(existing.branch_id) !== Number(req.user.branch_id) || isHqRole(existing.role)) {
+      return res.status(403).json({ error: 'Anda hanya dapat mengelola akun di cabang Anda sendiri.' });
+    }
+  }
+
+  const { username, full_name, nip, role, branch_id, unit, is_active, password } = req.body || {};
   if (id === req.user.id && is_active === 0) {
     return res.status(400).json({ error: 'Tidak dapat menonaktifkan akun sendiri.' });
   }
-  if (id === req.user.id && role && role !== 'admin') {
-    return res.status(400).json({ error: 'Tidak dapat menurunkan hak akses admin akun sendiri.' });
+  if (id === req.user.id && role && role !== existing.role) {
+    return res.status(400).json({ error: 'Tidak dapat mengubah hak akses akun sendiri.' });
   }
-  if (role && !['admin', 'technician', 'viewer'].includes(role)) {
+  const nextRole = role ?? existing.role;
+  if (!ALL_ROLES.includes(nextRole)) {
     return res.status(400).json({ error: 'Role tidak valid.' });
   }
+  if (req.user.role === 'branch_admin' && isHqRole(nextRole)) {
+    return res.status(403).json({ error: 'Admin Cabang tidak dapat menetapkan role Kantor Pusat.' });
+  }
+
+  let nextBranchId = existing.branch_id;
+  if (req.user.role === 'hq_admin') {
+    if (isHqRole(nextRole)) {
+      nextBranchId = null;
+    } else if (branch_id !== undefined) {
+      nextBranchId = Number(branch_id) || null;
+      if (!nextBranchId) {
+        return res.status(400).json({ error: 'Akun tingkat cabang wajib memilih Lokasi / Cabang.' });
+      }
+    }
+  }
+
   if (full_name !== undefined && !String(full_name).trim()) {
     return res.status(400).json({ error: 'Nama lengkap wajib diisi.' });
   }
@@ -198,6 +312,7 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
         full_name = ?,
         nip = ?,
         role = ?,
+        branch_id = ?,
         unit = ?,
         is_active = ?
       WHERE id = ?
@@ -205,7 +320,8 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
       nextUsername,
       full_name !== undefined ? String(full_name).trim() : existing.full_name,
       nip !== undefined ? String(nip).trim() : existing.nip,
-      role ?? existing.role,
+      nextRole,
+      nextBranchId,
       unit !== undefined ? String(unit).trim() : existing.unit,
       typeof is_active === 'number' ? is_active : existing.is_active,
       id
@@ -214,9 +330,9 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), id);
     }
     const updated = db
-      .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
       .get(id);
-    res.json(updated);
+    res.json(hydrateUser(updated));
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: `Username "${nextUsername}" sudah digunakan akun lain.` });
@@ -225,8 +341,8 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
   }
 });
 
-// PUT /api/auth/settings (Admin only)
-router.put('/settings', requireAuth, requireRole('admin'), (req, res) => {
+// PUT /api/auth/settings (HQ Admin only)
+router.put('/settings', requireAuth, requireRole('hq_admin'), (req, res) => {
   const b = req.body || {};
   const allowed = [
     'org_name',
@@ -247,8 +363,8 @@ router.put('/settings', requireAuth, requireRole('admin'), (req, res) => {
   res.json(getPublicSettings());
 });
 
-// POST /api/auth/logo (Admin only: upload company logo image)
-router.post('/logo', requireAuth, requireRole('admin'), (req, res) => {
+// POST /api/auth/logo (HQ Admin only: upload company logo image)
+router.post('/logo', requireAuth, requireRole('hq_admin'), (req, res) => {
   uploadLogo.single('logo')(req, res, (err) => {
     if (err) return res.status(400).json({ error: err.message || 'Gagal mengunggah logo.' });
     if (!req.file) return res.status(400).json({ error: 'File gambar logo wajib dipilih.' });
@@ -262,8 +378,8 @@ router.post('/logo', requireAuth, requireRole('admin'), (req, res) => {
   });
 });
 
-// DELETE /api/auth/logo (Admin only)
-router.delete('/logo', requireAuth, requireRole('admin'), (req, res) => {
+// DELETE /api/auth/logo (HQ Admin only)
+router.delete('/logo', requireAuth, requireRole('hq_admin'), (req, res) => {
   const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_logo'").get();
   db.prepare("DELETE FROM app_settings WHERE key = 'company_logo'").run();
   if (prev?.value) {
@@ -272,8 +388,8 @@ router.delete('/logo', requireAuth, requireRole('admin'), (req, res) => {
   res.json({ message: 'Logo perusahaan dihapus.', settings: getPublicSettings() });
 });
 
-// POST /api/auth/company-doc (Admin only: upload company profile PDF/document)
-router.post('/company-doc', requireAuth, requireRole('admin'), uploadCompanyDoc.single('document'), (req, res) => {
+// POST /api/auth/company-doc (HQ Admin only)
+router.post('/company-doc', requireAuth, requireRole('hq_admin'), uploadCompanyDoc.single('document'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'File dokumen profil perusahaan wajib dipilih.' });
   const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_profile_doc'").get();
   const stmt = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
@@ -285,8 +401,8 @@ router.post('/company-doc', requireAuth, requireRole('admin'), uploadCompanyDoc.
   res.json({ message: 'Dokumen profil perusahaan berhasil diunggah.', settings: getPublicSettings() });
 });
 
-// DELETE /api/auth/company-doc (Admin only)
-router.delete('/company-doc', requireAuth, requireRole('admin'), (req, res) => {
+// DELETE /api/auth/company-doc (HQ Admin only)
+router.delete('/company-doc', requireAuth, requireRole('hq_admin'), (req, res) => {
   const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_profile_doc'").get();
   db.prepare("DELETE FROM app_settings WHERE key IN ('company_profile_doc', 'company_profile_doc_name')").run();
   if (prev?.value) {

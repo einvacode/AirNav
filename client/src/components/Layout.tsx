@@ -9,36 +9,40 @@ import {
   QrCode,
   FileBarChart2,
   CloudUpload,
+  Building2,
   Users,
   LogOut,
   Search,
   Menu,
   X,
   Radar,
+  Globe,
+  MapPin,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ROLE_LABELS } from '../lib/constants';
 import { api } from '../lib/api';
 import type { Equipment } from '../types';
 
-const NAV_ITEMS = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/equipment', label: 'Daftar Peralatan', icon: Radio },
-  { to: '/maintenance', label: 'Riwayat Pemeliharaan', icon: Wrench },
-  { to: '/parts', label: 'Ganti Part & Stok', icon: Package },
-  { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
-  { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
-  { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
-  { to: '/backup', label: 'Backup & Sync GitHub', icon: CloudUpload },
-  { to: '/settings', label: 'Pengguna & Cabang', icon: Users },
-];
-
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { user, settings, logout } = useAuth();
+  const { user, settings, branches, activeBranchId, setActiveBranchId, isHq, isHqAdmin, isBranchAdmin, logout } = useAuth();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [quickCode, setQuickCode] = useState('');
   const [quickErr, setQuickErr] = useState('');
+
+  const navItems = [
+    { to: '/', label: isHq && activeBranchId === 'ALL' ? 'Command Center Pusat' : 'Dashboard', icon: LayoutDashboard, end: true },
+    { to: '/equipment', label: 'Daftar Peralatan', icon: Radio },
+    { to: '/maintenance', label: 'Riwayat Pemeliharaan', icon: Wrench },
+    { to: '/parts', label: 'Ganti Part & Stok', icon: Package },
+    { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
+    { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
+    { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
+    ...(isHq || isBranchAdmin ? [{ to: '/branches', label: 'Cabang / Lokasi', icon: Building2 }] : []),
+    ...(isHqAdmin ? [{ to: '/backup', label: 'Backup & Sync GitHub', icon: CloudUpload }] : []),
+    { to: '/settings', label: 'Pengguna & Profil', icon: Users },
+  ];
 
   const handleQuickLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,12 +60,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex min-h-screen bg-[#f4f7fb]">
-      {/* Mobile backdrop */}
       {sidebarOpen && (
-        <div
-          className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden"
-          onClick={() => setSidebarOpen(false)}
-        />
+        <div className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden" onClick={() => setSidebarOpen(false)} />
       )}
 
       {/* Sidebar */}
@@ -72,14 +72,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
       >
         {/* Brand */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex min-w-0 items-center gap-3">
             {settings.company_logo ? (
               <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-1 shadow-lg shadow-sky-900/40">
-                <img
-                  src={`/uploads/${settings.company_logo}`}
-                  alt="Logo"
-                  className="h-full w-full object-contain"
-                />
+                <img src={`/uploads/${settings.company_logo}`} alt="Logo" className="h-full w-full object-contain" />
               </div>
             ) : (
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-lg shadow-sky-900/40">
@@ -94,21 +90,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </span>
               </div>
               <p className="truncate text-[11px] text-slate-400">
-                {settings.branch_code || 'CNS-ATM AssetCare'}
+                {isHq ? 'Multi-Tenant Pusat' : user?.branch_code || 'CNS-ATM'}
               </p>
             </div>
           </div>
-          <button
-            className="rounded-lg p-1 text-slate-400 hover:text-white lg:hidden"
-            onClick={() => setSidebarOpen(false)}
-          >
+          <button className="rounded-lg p-1 text-slate-400 hover:text-white lg:hidden" onClick={() => setSidebarOpen(false)}>
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Navigation */}
         <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             return (
               <NavLink
@@ -136,7 +129,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="mb-3 rounded-xl bg-white/5 p-3">
             <p className="truncate text-sm font-semibold text-white">{user?.full_name}</p>
             <p className="truncate text-[11px] text-sky-300">{user ? ROLE_LABELS[user.role] : ''}</p>
-            {user?.nip && <p className="mt-0.5 font-mono text-[10px] text-slate-400">NIP: {user.nip}</p>}
+            <p className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+              {isHq ? 'Kantor Pusat (Semua Lokasi)' : `${user?.branch_code || ''} — ${user?.branch_name || ''}`}
+            </p>
           </div>
           <button
             type="button"
@@ -151,9 +146,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar */}
-        <header className="no-print sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/90 bg-white/90 px-4 py-3 backdrop-blur-md lg:px-6">
-          <div className="flex items-center gap-3">
+        {/* Top Bar with Multi-Tenant Scope Switcher */}
+        <header className="no-print sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/90 bg-white/95 px-4 py-2.5 backdrop-blur-md lg:px-6">
+          <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
@@ -161,32 +156,52 @@ export function Layout({ children }: { children: React.ReactNode }) {
             >
               <Menu className="h-5 w-5" />
             </button>
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
-                {settings.org_name || 'AirNav Indonesia'}
-              </p>
-              <p className="text-xs text-slate-500">
-                {settings.branch_name || 'Divisi Teknik CNS-ATM'}
-                {settings.branch_code ? ` • ${settings.branch_code}` : ''}
-              </p>
-            </div>
+
+            {isHq ? (
+              <div className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50/70 px-3 py-1.5">
+                <Globe className="h-4 w-4 shrink-0 text-sky-700" />
+                <span className="hidden text-[11px] font-bold text-sky-900 sm:inline">Pantau Lokasi:</span>
+                <select
+                  value={activeBranchId}
+                  onChange={(e) => setActiveBranchId(e.target.value)}
+                  className="rounded-lg border border-sky-200 bg-white px-2.5 py-1 text-xs font-bold text-[#0B2545] focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="ALL">🌐 Semua Cabang / Nasional ({branches.length} Lokasi)</option>
+                  {branches.map((b) => (
+                    <option key={b.id} value={String(b.id)}>
+                      [{b.code}] {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <MapPin className="h-4 w-4 shrink-0 text-sky-700" />
+                <div>
+                  <p className="text-xs font-extrabold text-[#0B2545]">
+                    {user?.branch_code} — {user?.branch_name}
+                  </p>
+                  <p className="text-[10px] text-slate-500">{settings.org_name || 'AirNav Indonesia'}</p>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Quick QR / Asset Code Lookup */}
           <form onSubmit={handleQuickLookup} className="relative flex items-center gap-2">
             <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
                 value={quickCode}
                 onChange={(e) => setQuickCode(e.target.value)}
                 placeholder="Scan QR / Cari Kode Alat / S/N..."
-                className="w-60 rounded-xl border border-slate-200 bg-slate-50 py-2 pr-3 pl-9 text-xs text-slate-800 transition focus:border-sky-500 focus:bg-white focus:outline-none sm:w-72"
+                className="w-52 rounded-xl border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-800 transition focus:border-sky-500 focus:bg-white focus:outline-none sm:w-64"
               />
             </div>
             <button
               type="submit"
-              className="rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#134074]"
+              className="rounded-xl bg-[#0B2545] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#134074]"
             >
               Buka Alat
             </button>
@@ -198,7 +213,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </form>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">{children}</main>
+        {/* Keyed by activeBranchId so HQ switching branch instantaneously reloads scoped views */}
+        <main key={activeBranchId} className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">
+          {children}
+        </main>
       </div>
     </div>
   );

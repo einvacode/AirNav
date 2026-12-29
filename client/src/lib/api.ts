@@ -1,4 +1,7 @@
 const TOKEN_KEY = 'airnav_sipal_token';
+const BRANCH_SCOPE_KEY = 'airnav_sipal_hq_branch';
+
+let activeBranchHeader: string = localStorage.getItem(BRANCH_SCOPE_KEY) || 'ALL';
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -7,6 +10,15 @@ export function getToken(): string | null {
 export function setToken(token: string | null) {
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function getActiveBranchHeader(): string {
+  return activeBranchHeader;
+}
+
+export function setActiveBranchHeader(branchId: string) {
+  activeBranchHeader = branchId || 'ALL';
+  localStorage.setItem(BRANCH_SCOPE_KEY, activeBranchHeader);
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -20,6 +32,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
+  }
+  if (activeBranchHeader && activeBranchHeader !== 'ALL') {
+    headers['X-Branch-Id'] = activeBranchHeader;
   }
 
   const res = await fetch(`/api${path}`, {
@@ -66,6 +81,9 @@ export function downloadExcel(endpointPath: string, params?: Record<string, stri
   const token = getToken();
   const search = new URLSearchParams();
   if (token) search.set('token', token);
+  if (activeBranchHeader && activeBranchHeader !== 'ALL') {
+    search.set('branch_id', activeBranchHeader);
+  }
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       if (v && v !== 'ALL') search.set(k, v);

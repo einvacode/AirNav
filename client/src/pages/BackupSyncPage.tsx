@@ -58,7 +58,7 @@ interface GhCommit {
 }
 
 export function BackupSyncPage() {
-  const { isAdmin } = useAuth();
+  const { isHqAdmin } = useAuth();
   const [status, setStatus] = useState<BackupStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'github' | 'local' | 'code'>('github');
@@ -122,21 +122,21 @@ export function BackupSyncPage() {
   };
 
   useEffect(() => {
-    if (isAdmin) {
+    if (isHqAdmin) {
       loadStatus();
       loadGhHistory();
     } else {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [isHqAdmin]);
 
-  if (!isAdmin) {
+  if (!isHqAdmin) {
     return (
       <div className="rounded-2xl border border-amber-200 bg-amber-50 p-8 text-center">
         <AlertTriangle className="mx-auto h-8 w-8 text-amber-600" />
-        <h2 className="mt-2 text-base font-bold text-slate-900">Akses Khusus Administrator</h2>
+        <h2 className="mt-2 text-base font-bold text-slate-900">Akses Khusus Super Admin Pusat</h2>
         <p className="mt-1 text-xs text-slate-600">
-          Menu Backup, Restore &amp; Sinkronisasi GitHub hanya dapat diakses oleh akun Administrator.
+          Menu Backup, Restore &amp; Sinkronisasi GitHub hanya dapat diakses oleh akun Super Admin Kantor Pusat.
         </p>
       </div>
     );

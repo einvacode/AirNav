@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { hashPassword } from './auth.js';
+import { hashPassword, registerUserLoader } from './auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,14 +22,34 @@ db.exec('PRAGMA cache_size = -32000;');
 db.exec('PRAGMA temp_store = MEMORY;');
 db.exec('PRAGMA foreign_keys = ON;');
 
+registerUserLoader((userId) => {
+  return db
+    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active FROM users WHERE id = ?')
+    .get(userId);
+});
+
 export function initDatabase() {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS branches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      region TEXT DEFAULT '',
+      address TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      email TEXT DEFAULT '',
+      manager_name TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT UNIQUE NOT NULL,
       full_name TEXT NOT NULL,
       nip TEXT DEFAULT '',
-      role TEXT NOT NULL CHECK(role IN ('admin', 'technician', 'viewer')),
+      role TEXT NOT NULL CHECK(role IN ('hq_admin', 'hq_viewer', 'branch_admin', 'branch_lead', 'technician', 'viewer')),
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
       unit TEXT DEFAULT 'Teknik CNS-ATM',
       password_hash TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -195,6 +215,7 @@ export function initDatabase() {
   runMigrations();
   seedInitialData();
   ensureDurabilityAndAllEquipmentPm();
+  ensureMultiTenantBranchesAndData();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -205,7 +226,60 @@ function addColumnIfMissing(table, colDef) {
   }
 }
 
+function migrateUsersTableForMultiTenant() {
+  const tbl = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
+  if (!tbl || !tbl.sql) return;
+  const needsRoleMigration = !tbl.sql.includes('hq_admin');
+  const cols = db.prepare('PRAGMA table_info(users)').all();
+  const hasBranchId = cols.some((c) => c.name === 'branch_id');
+
+  if (!needsRoleMigration && hasBranchId) return;
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN;');
+  try {
+    db.exec(`
+      CREATE TABLE users_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        full_name TEXT NOT NULL,
+        nip TEXT DEFAULT '',
+        role TEXT NOT NULL CHECK(role IN ('hq_admin', 'hq_viewer', 'branch_admin', 'branch_lead', 'technician', 'viewer')),
+        branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+        unit TEXT DEFAULT 'Teknik CNS-ATM',
+        password_hash TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+      );
+    `);
+
+    const branchExpr = hasBranchId ? 'branch_id' : 'NULL';
+    db.exec(`
+      INSERT INTO users_new (id, username, full_name, nip, role, branch_id, unit, password_hash, is_active, created_at)
+      SELECT
+        id, username, full_name, nip,
+        CASE WHEN role = 'admin' THEN 'hq_admin' ELSE role END,
+        ${branchExpr},
+        unit, password_hash, is_active, created_at
+      FROM users;
+    `);
+    db.exec('DROP TABLE users;');
+    db.exec('ALTER TABLE users_new RENAME TO users;');
+    db.exec('COMMIT;');
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch {}
+    db.exec('PRAGMA foreign_keys = ON;');
+    throw err;
+  }
+  db.exec('PRAGMA foreign_keys = ON;');
+}
+
 function runMigrations() {
+  migrateUsersTableForMultiTenant();
+
+  addColumnIfMissing('equipment', 'branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL');
+  addColumnIfMissing('spare_parts', 'branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL');
+
   addColumnIfMissing('spare_parts', 'expected_life_days INTEGER DEFAULT 0');
   addColumnIfMissing('spare_parts', 'reminder_before_days INTEGER DEFAULT 30');
   addColumnIfMissing('spare_parts', "durability_notes TEXT DEFAULT ''");
@@ -222,12 +296,15 @@ function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_part_rep_maint ON part_replacements(maintenance_id);
     CREATE INDEX IF NOT EXISTS idx_part_rep_active_due ON part_replacements(is_active_installed, expected_life_days, next_service_due);
     CREATE INDEX IF NOT EXISTS idx_eq_cat_status_code ON equipment(category, status, code);
+    CREATE INDEX IF NOT EXISTS idx_eq_branch_cat_status ON equipment(branch_id, category, status, code);
     CREATE INDEX IF NOT EXISTS idx_eq_location ON equipment(location);
     CREATE INDEX IF NOT EXISTS idx_eq_sn ON equipment(serial_number);
     CREATE INDEX IF NOT EXISTS idx_maint_eq_date ON maintenance_logs(equipment_id, start_date DESC);
     CREATE INDEX IF NOT EXISTS idx_maint_type_date ON maintenance_logs(type, start_date DESC);
     CREATE INDEX IF NOT EXISTS idx_pm_eq_active_due ON pm_schedules(equipment_id, is_active, next_due_date);
     CREATE INDEX IF NOT EXISTS idx_sp_cat_stock ON spare_parts(category, stock_qty, min_stock);
+    CREATE INDEX IF NOT EXISTS idx_sp_branch_cat ON spare_parts(branch_id, category, stock_qty);
+    CREATE INDEX IF NOT EXISTS idx_users_branch ON users(branch_id);
     CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
     CREATE INDEX IF NOT EXISTS idx_att_maint ON attachments(maintenance_id);
   `);
@@ -415,7 +492,7 @@ function seedInitialDataBody() {
     INSERT INTO users (username, full_name, nip, role, unit, password_hash)
     VALUES (?, ?, ?, ?, ?, ?)
   `);
-  const adminId = insertUser.run('admin', 'Budi Santoso, S.T.', 'AN-19880412-001', 'admin', 'Manajer Teknik CNS-ATM', hashPassword('admin123')).lastInsertRowid;
+  const adminId = insertUser.run('admin', 'Budi Santoso, S.T.', 'AN-19880412-001', 'hq_admin', 'Direktorat Teknik Kantor Pusat', hashPassword('admin123')).lastInsertRowid;
   const tech1Id = insertUser.run('teknisi', 'Andi Pratama, A.Md.T.', 'AN-19940720-042', 'technician', 'Teknisi CNS-ATM Senior', hashPassword('teknisi123')).lastInsertRowid;
   insertUser.run('viewer', 'Ir. Hendra Wijaya', 'AN-19820115-009', 'viewer', 'Supervisor Operasi & Kesiapan', hashPassword('viewer123'));
 
@@ -787,4 +864,258 @@ function seedInitialDataBody() {
     'NORMAL', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Ir. Hendra Wijaya', 0,
     'Kondisi fisik shelter dan antena sangat baik.', tech1Id
   );
+}
+
+function ensureMultiTenantBranchesAndData() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  const ensureBranch = (code, name, region, address, phone, email, manager_name) => {
+    const existing = db.prepare('SELECT id FROM branches WHERE code = ?').get(code);
+    if (existing) return existing.id;
+    return db.prepare(`
+      INSERT INTO branches (code, name, region, address, phone, email, manager_name, is_active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    `).run(code, name, region, address, phone, email, manager_name).lastInsertRowid;
+  };
+
+  const bCgk = ensureBranch(
+    'WIII',
+    'Cabang JATSC (Soekarno-Hatta)',
+    'Regional Barat',
+    'Gedung JATSC, Bandara Internasional Soekarno-Hatta, Tangerang',
+    '(021) 5591-5000',
+    'jatsc@airnavindonesia.co.id',
+    'Ir. Hendra Wijaya, M.T.'
+  );
+
+  // Assign any legacy un-branched records to Branch #1 (WIII)
+  db.prepare('UPDATE equipment SET branch_id = ? WHERE branch_id IS NULL').run(bCgk);
+  db.prepare('UPDATE spare_parts SET branch_id = ? WHERE branch_id IS NULL').run(bCgk);
+  db.prepare("UPDATE users SET branch_id = ? WHERE branch_id IS NULL AND role NOT IN ('hq_admin', 'hq_viewer')").run(bCgk);
+  db.prepare("UPDATE users SET branch_id = NULL WHERE role IN ('hq_admin', 'hq_viewer')").run();
+
+  // Only seed additional AirNav branches once (when branch count < 2)
+  const branchCount = db.prepare('SELECT COUNT(*) c FROM branches').get().c;
+  if (branchCount >= 2) return;
+
+  db.exec('BEGIN');
+  try {
+    const bSub = ensureBranch(
+      'WARR',
+      'Cabang Surabaya (Juanda)',
+      'Regional Tengah',
+      'Bandara Internasional Juanda, Sidoarjo, Jawa Timur',
+      '(031) 866-7512',
+      'sub@airnavindonesia.co.id',
+      'Agus Wahyudi, S.T.'
+    );
+    const bDps = ensureBranch(
+      'WADD',
+      'Cabang Denpasar (Ngurah Rai)',
+      'Regional Tengah',
+      'Bandara Internasional I Gusti Ngurah Rai, Badung, Bali',
+      '(0361) 935-1011',
+      'dps@airnavindonesia.co.id',
+      'I Made Surya Darma, S.T.'
+    );
+    const bUpg = ensureBranch(
+      'WAAA',
+      'Cabang Makassar (MATSC)',
+      'Regional Timur',
+      'Gedung MATSC, Bandara Sultan Hasanuddin, Maros, Sulawesi Selatan',
+      '(0411) 550-123',
+      'matsc@airnavindonesia.co.id',
+      'Rahmat Hidayat, S.T., M.M.'
+    );
+
+    const ensureUser = (username, fullName, nip, role, branchId, unit, pw) => {
+      const ex = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+      if (ex) return ex.id;
+      return db.prepare(`
+        INSERT INTO users (username, full_name, nip, role, branch_id, unit, password_hash)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(username, fullName, nip, role, branchId, unit, hashPassword(pw)).lastInsertRowid;
+    };
+
+    // HQ Monitoring + Branch Lead / Admin / Technician accounts
+    ensureUser('pusat', 'Dr. Rina Kusuma, M.T.', 'AN-19800511-002', 'hq_viewer', null, 'Direktorat Operasi & Teknik Pusat', 'pusat123');
+    ensureUser('admin_cgk', 'Dimas Prasetyo, S.T.', 'AN-19900214-015', 'branch_admin', bCgk, 'Admin Teknik JATSC', 'cabang123');
+    ensureUser('pimpinan_cgk', 'Ir. Hendra Wijaya, M.T.', 'AN-19820115-009', 'branch_lead', bCgk, 'General Manager Cabang JATSC', 'pimpinan123');
+
+    ensureUser('pimpinan_sub', 'Agus Wahyudi, S.T.', 'AN-19830922-018', 'branch_lead', bSub, 'General Manager Cabang Surabaya', 'pimpinan123');
+    const techSub = ensureUser('teknisi_sub', 'Fajar Nugroho, A.Md.T.', 'AN-19950610-088', 'technician', bSub, 'Teknisi CNS-ATM Surabaya', 'teknisi123');
+    ensureUser('admin_sub', 'Rudi Hartono, S.T.', 'AN-19891103-034', 'branch_admin', bSub, 'Manajer Teknik Surabaya', 'cabang123');
+
+    ensureUser('pimpinan_dps', 'I Made Surya Darma, S.T.', 'AN-19840417-021', 'branch_lead', bDps, 'General Manager Cabang Denpasar', 'pimpinan123');
+    const techDps = ensureUser('teknisi_dps', 'Putu Mahendra, A.Md.T.', 'AN-19960328-104', 'technician', bDps, 'Teknisi CNS-ATM Denpasar', 'teknisi123');
+
+    ensureUser('pimpinan_upg', 'Rahmat Hidayat, S.T., M.M.', 'AN-19811205-012', 'branch_lead', bUpg, 'General Manager Cabang MATSC', 'pimpinan123');
+    const techUpg = ensureUser('teknisi_upg', 'Arifuddin, A.Md.T.', 'AN-19930819-077', 'technician', bUpg, 'Teknisi CNS-ATM MATSC', 'teknisi123');
+
+    const insEq = db.prepare(`
+      INSERT INTO equipment (
+        branch_id, code, name, category, sub_category, brand, model, serial_number, asset_number,
+        location, unit_branch, status, purchase_date, purchase_price, vendor, po_number,
+        warranty_until, install_date, commissioning_date, ba_install_number, expected_life_years,
+        frequency, power_rating, specs_notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const insPm = db.prepare(`
+      INSERT INTO pm_schedules (
+        equipment_id, title, frequency_type, interval_days, checklist,
+        last_done_date, next_due_date, assigned_to, is_active, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+
+    const insMaint = db.prepare(`
+      INSERT INTO maintenance_logs (
+        equipment_id, work_order_no, type, title, start_date, end_date,
+        downtime_minutes, symptoms, root_cause, actions_taken, measurements,
+        condition_before, condition_after, technician_name, supervisor_name, cost, notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const insSp = db.prepare(`
+      INSERT INTO spare_parts (
+        branch_id, part_code, part_number, name, category, brand, compatible_equipment,
+        storage_location, stock_qty, min_stock, unit, unit_price,
+        expected_life_days, reminder_before_days, durability_notes, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const insRep = db.prepare(`
+      INSERT INTO part_replacements (
+        equipment_id, spare_part_id, replacement_date, part_name, part_brand, part_number,
+        quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+        unit_cost, expected_life_days, reminder_before_days, durability_notes, next_service_due,
+        is_active_installed, technician_name, notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+    `);
+
+    // ---- SURABAYA (WARR) ----
+    const subEq1 = insEq.run(
+      bSub, 'SUB-COM-VHF-001', 'VHF Transceiver APP Juanda 125.1 MHz', 'COM', 'VHF TX/RX',
+      'Rohde & Schwarz', 'Series 4200', 'RS-SUB-4200-112', 'BMN-SUB-2022-001',
+      'Tower Juanda Lt. 2 - Rak COM-1', 'Cabang Surabaya', 'NORMAL',
+      '2022-04-10', 390000000, 'PT. Elektronika Aviasi', 'PO/SUB/2022/011',
+      '2025-04-10', '2022-07-01', '2022-07-15', 'BA-SAT/SUB/2022/004', 12,
+      '125.100 MHz', '50W RF', 'Main Approach Surabaya.', techSub
+    ).lastInsertRowid;
+
+    const subEq2 = insEq.run(
+      bSub, 'SUB-NAV-ILS-001', 'ILS Localizer & Glide Path RWY 10', 'NAV', 'ILS Cat I',
+      'Indra Navia', 'Normarc 7000B', 'IND-SUB-7000-441', 'BMN-SUB-2021-014',
+      'Runway 10 Shelter Juanda', 'Cabang Surabaya', 'NORMAL',
+      '2021-06-15', 5800000000, 'PT. Indra Aviasi Solusi', 'PO/SUB/2021/055',
+      '2024-06-15', '2021-10-12', '2021-11-20', 'BA-COMM/SUB/2021/019', 15,
+      '110.500 MHz / 329.600 MHz', '25W Dual TX', 'Kalibrasi terakhir lulus Cat-I.', techSub
+    ).lastInsertRowid;
+
+    const subEq3 = insEq.run(
+      bSub, 'SUB-SUR-MSSR-001', 'MSSR Mode-S Radar Surabaya', 'SUR', 'MSSR Radar',
+      'Thales', 'RSM970S', 'THL-SUB-970S-08', 'BMN-SUB-2020-003',
+      'Radar Site Sedati Juanda', 'Cabang Surabaya', 'DEGRADED',
+      '2020-03-11', 11800000000, 'PT. Thales Indonesia', 'PO/SUB/2020/020',
+      '2023-03-11', '2020-08-20', '2020-10-05', 'BA-SAT/SUB/2020/012', 15,
+      '1030/1090 MHz', '1.5 kW', 'Channel A normal, Channel B monitoring PSU.', techSub
+    ).lastInsertRowid;
+
+    const subEq4 = insEq.run(
+      bSub, 'SUB-SUP-UPS-001', 'UPS 60 kVA Redundant Tower Juanda', 'SUP', 'UPS 3-Phase',
+      'Socomec', 'Masterys GP4 60kVA', 'SOC-SUB-60-902', 'BMN-SUB-2022-040',
+      'Power House Juanda', 'Cabang Surabaya', 'NORMAL',
+      '2022-08-01', 640000000, 'PT. Daya Utama', 'PO/SUB/2022/089',
+      '2025-08-01', '2022-10-05', '2022-10-20', 'BA-COMM/SUB/2022/031', 10,
+      '50 Hz / 380V', '60 kVA', 'Redundant N+1.', techSub
+    ).lastInsertRowid;
+
+    insPm.run(subEq1, 'PM Bulanan VHF APP 125.1 MHz Surabaya', 'MONTHLY', 30, JSON.stringify(['Ukur TX Power 50W', 'Cek VSWR < 1.5', 'Bersihkan Filter']), fmt(-20), fmt(10), 'Fajar Nugroho, A.Md.T.', '');
+    insPm.run(subEq2, 'Inspeksi Mingguan ILS RWY 10 Juanda', 'WEEKLY', 7, JSON.stringify(['Cek DDM/SDM Monitor', 'Cek Kondisi Shelter']), fmt(-10), fmt(-3), 'Fajar Nugroho, A.Md.T.', 'Terlambat 3 hari.');
+    insPm.run(subEq3, 'PM Bulanan Radar MSSR Sedati', 'MONTHLY', 30, JSON.stringify(['Cek Tegangan PSU A/B', 'Cek Peak Power 1030MHz']), fmt(-25), fmt(5), 'Fajar Nugroho, A.Md.T.', '');
+    insPm.run(subEq4, 'Inspeksi Bulanan Baterai UPS 60kVA', 'MONTHLY', 30, JSON.stringify(['Ukur Tegangan Bank Baterai', 'Cek Suhu Ruang']), fmt(-12), fmt(18), 'Fajar Nugroho, A.Md.T.', '');
+
+    insMaint.run(subEq3, 'WO-SUB-2026-041', 'CORRECTIVE', 'Pengecekan Fluktuasi Tegangan PSU Channel B MSSR', fmt(-3) + 'T10:00', fmt(-3) + 'T14:00', 0, 'Alarm Voltage Ripple PSU B', 'Kapasitor filter PSU B melemah', 'Alihkan operasional penuh ke Channel A, pemesanan modul PSU B ke gudang pusat.', 'Ch-A: Normal | Ch-B Ripple: 420mV', 'FAULT', 'DEGRADED', 'Fajar Nugroho, A.Md.T.', 'Agus Wahyudi, S.T.', 0, 'Operasi radar tetap aman via Ch-A.', techSub);
+    insMaint.run(subEq1, 'WO-SUB-2026-039', 'PREVENTIVE', 'PM Bulanan VHF APP 125.1 MHz', fmt(-20) + 'T08:00', fmt(-20) + 'T09:15', 0, 'Rutin bulanan', '-', 'Pengukuran RF power dan pembersihan filter kipas.', 'TX: 49.9W | VSWR: 1.14', 'NORMAL', 'NORMAL', 'Fajar Nugroho, A.Md.T.', 'Agus Wahyudi, S.T.', 0, '', techSub);
+
+    const spSub1 = insSp.run(bSub, 'SP-SUB-001', 'RS-6144.7100.00', 'Cooling Fan VHF R&S 4200 (Gudang SUB)', 'COM', 'Rohde & Schwarz', 'Series 4200', 'Gudang SUB Rak A1', 1, 2, 'Pcs', 2400000, 365, 30, 'Kipas R&S rata-rata usia pakai 1 tahun operasi 24/7.', '').lastInsertRowid;
+    const subInstDate = fmt(-350);
+    insRep.run(subEq1, spSub1, subInstDate, 'Cooling Fan VHF R&S 4200', 'Rohde & Schwarz', 'RS-6144.7100.00', 1, 'Pcs', 'FAN-SUB-24-01', 'FAN-SUB-25-09', 'PREVENTIVE', 'SCRAP', 2400000, 365, 30, 'Kipas R&S rata-rata usia pakai 1 tahun operasi 24/7; ganti preventif sebelum macet.', addDays(new Date(subInstDate + 'T00:00:00'), 365), 'Fajar Nugroho, A.Md.T.', 'Dipantau reminder 1 tahun.', techSub);
+
+    // ---- DENPASAR (WADD) ----
+    const dpsEq1 = insEq.run(
+      bDps, 'DPS-NAV-DVOR-001', 'DVOR / DME Ngurah Rai (BLI)', 'NAV', 'DVOR/DME',
+      'Thales', 'DVOR 432 / DME 435', 'THL-DPS-432-09', 'BMN-DPS-2021-007',
+      'Site DVOR Selatan RWY 09', 'Cabang Denpasar', 'FAULT',
+      '2021-02-18', 7100000000, 'PT. Thales Indonesia', 'PO/DPS/2021/015',
+      '2024-02-18', '2021-07-02', '2021-08-14', 'BA-COMM/DPS/2021/008', 15,
+      '116.200 MHz / Ch 109X', '100W Carrier', 'Dalam penanganan gangguan modul transponder DME.', techDps
+    ).lastInsertRowid;
+
+    const dpsEq2 = insEq.run(
+      bDps, 'DPS-COM-VCCS-001', 'VCCS Tower & APP Bali', 'COM', 'VCCS',
+      'Frequentis', 'VCS 3020X', 'FRQ-DPS-3020-77', 'BMN-DPS-2023-012',
+      'Ruang Server Tower Bali Lt. 3', 'Cabang Denpasar', 'NORMAL',
+      '2023-01-10', 3950000000, 'PT. Frequentis Indonesia', 'PO/DPS/2023/003',
+      '2026-01-10', '2023-05-04', '2023-06-01', 'BA-SAT/DPS/2023/005', 15,
+      'VoIP ED-137', 'Dual 48V DC', '18 Working Positions aktif.', techDps
+    ).lastInsertRowid;
+
+    const dpsEq3 = insEq.run(
+      bDps, 'DPS-SUP-GEN-001', 'Genset 300 kVA Power House Bali', 'SUP', 'Generator Set',
+      'Caterpillar', 'C9 300kVA', 'CAT-DPS-300-218', 'BMN-DPS-2020-022',
+      'Power House Ngurah Rai', 'Cabang Denpasar', 'NORMAL',
+      '2020-09-05', 980000000, 'PT. Trakindo Utama', 'PO/DPS/2020/092',
+      '2023-09-05', '2020-12-01', '2020-12-20', 'BA-COMM/DPS/2020/029', 15,
+      '50 Hz / 1500 RPM', '300 kVA', 'AMF/ATS otomatis.', techDps
+    ).lastInsertRowid;
+
+    insPm.run(dpsEq1, 'Ground Check Bulanan DVOR/DME BLI', 'MONTHLY', 30, JSON.stringify(['Ukur Bearing 8 Radial', 'Cek DME Delay & Reply Efficiency']), fmt(-31), fmt(-1), 'Putu Mahendra, A.Md.T.', 'Menunggu perbaikan DME selesai.');
+    insPm.run(dpsEq2, 'PM Bulanan VCCS Bali', 'MONTHLY', 30, JSON.stringify(['Uji Switch Redundancy', 'Cek Suhu Rak']), fmt(-14), fmt(16), 'Putu Mahendra, A.Md.T.', '');
+    insPm.run(dpsEq3, 'Warming-up Mingguan Genset 300kVA', 'WEEKLY', 7, JSON.stringify(['Warming up 15 menit', 'Cek Oli & Solar']), fmt(-5), fmt(2), 'Putu Mahendra, A.Md.T.', '');
+
+    insMaint.run(dpsEq1, 'WO-DPS-2026-088', 'CORRECTIVE', 'Gangguan Transponder DME 435 — Shutdown Otomatis', fmt(-1) + 'T06:45', null, 360, 'DME Monitor Shutdown, Reply Efficiency turun di bawah 70%.', 'Indikasi kerusakan RF Driver Board pada DME TX-1 & TX-2.', 'NOTAM diterbitkan untuk DME BLI; diagnosa modul RF Driver & koordinasi pengiriman spare dari Kantor Pusat.', 'DVOR: Normal | DME TX Power: Drop', 'NORMAL', 'FAULT', 'Putu Mahendra, A.Md.T.', 'I Made Surya Darma, S.T.', 0, 'Prioritas tinggi — dipantau langsung Pusat.', techDps);
+    insSp.run(bDps, 'SP-DPS-001', 'THL-DME-RFDRV-02', 'RF Driver Board DME 435 (Gudang DPS)', 'NAV', 'Thales', 'DME 435', 'Gudang DPS Rak B2', 0, 1, 'Modul', 75000000, 1460, 60, 'Stok habis — segera ajukan mutasi/pengadaan.', '');
+
+    // ---- MAKASSAR (WAAA / MATSC) ----
+    const upgEq1 = insEq.run(
+      bUpg, 'UPG-ATM-SYS-001', 'ATC Automation System MATSC (Upper Airspace)', 'ATM', 'ATC System',
+      'Thales', 'TopSky-ATC', 'THL-UPG-TOPSKY-01', 'BMN-UPG-2022-001',
+      'Data Center MATSC Lt. 2', 'Cabang Makassar', 'NORMAL',
+      '2022-03-01', 18500000000, 'PT. Thales Indonesia', 'PO/UPG/2022/001',
+      '2025-03-01', '2022-09-10', '2022-11-01', 'BA-SAT/UPG/2022/001', 12,
+      'Dual Fiber Backbone', 'Redundant 2x 1200W', 'Melayani FIR Ujung Pandang.', techUpg
+    ).lastInsertRowid;
+
+    const upgEq2 = insEq.run(
+      bUpg, 'UPG-COM-HF-001', 'HF Transceiver Oceanic Extended Range', 'COM', 'HF TX/RX',
+      'Rohde & Schwarz', 'M3SR Series 4100', 'RS-UPG-4100-552', 'BMN-UPG-2021-018',
+      'Site TX HF Maros', 'Cabang Makassar', 'NORMAL',
+      '2021-05-12', 1450000000, 'PT. Elektronika Aviasi', 'PO/UPG/2021/034',
+      '2024-05-12', '2021-09-02', '2021-09-25', 'BA-SAT/UPG/2021/016', 12,
+      '5655 / 8942 kHz SSB', '1 kW PEP', 'Komunikasi Oceanic Timur.', techUpg
+    ).lastInsertRowid;
+
+    const upgEq3 = insEq.run(
+      bUpg, 'UPG-SUP-UPS-001', 'UPS 80 kVA Data Center MATSC', 'SUP', 'UPS 3-Phase',
+      'Vertiv / Liebert', 'EXL S1 80kVA', 'VRT-UPG-80-411', 'BMN-UPG-2023-009',
+      'Power Room MATSC', 'Cabang Makassar', 'NORMAL',
+      '2023-06-14', 890000000, 'PT. Daya Prima', 'PO/UPG/2023/044',
+      '2026-06-14', '2023-08-22', '2023-09-05', 'BA-COMM/UPG/2023/014', 10,
+      '50 Hz / 380V', '80 kVA', 'Backup utama TopSky-ATC.', techUpg
+    ).lastInsertRowid;
+
+    insPm.run(upgEq1, 'Audit Mingguan Server & CWP TopSky-ATC', 'WEEKLY', 7, JSON.stringify(['Cek Redundancy FDP/RDP', 'Verifikasi Backup Log & Recording', 'Cek Suhu Ruang Server']), fmt(-3), fmt(4), 'Arifuddin, A.Md.T.', '');
+    insPm.run(upgEq2, 'PM Bulanan HF TX 1kW Site Maros', 'MONTHLY', 30, JSON.stringify(['Ukur PEP Output 1kW', 'Cek ATU & VSWR Antena']), fmt(-16), fmt(14), 'Arifuddin, A.Md.T.', '');
+    insPm.run(upgEq3, 'Inspeksi Bulanan UPS 80kVA MATSC', 'MONTHLY', 30, JSON.stringify(['Cek Impedansi Baterai', 'Cek Beban Phase R/S/T']), fmt(-10), fmt(20), 'Arifuddin, A.Md.T.', '');
+
+    insMaint.run(upgEq1, 'WO-UPG-2026-102', 'PREVENTIVE', 'Audit Kesehatan Cluster FDP/RDP & Verifikasi Radar Feed MATSC', fmt(-3) + 'T09:00', fmt(-3) + 'T11:30', 0, 'Pemeliharaan mingguan rutin', '-', 'Verifikasi seluruh feed ADS-B & MSSR, backup database adaptasi, dan uji failover server FDP.', 'CPU Avg: 22% | Sync Latency: < 15ms | All Feeds OK', 'NORMAL', 'NORMAL', 'Arifuddin, A.Md.T.', 'Rahmat Hidayat, S.T., M.M.', 0, 'Sistem sangat stabil.', techUpg);
+    insSp.run(bUpg, 'SP-UPG-001', 'VRT-FAN-80K-01', 'Fan Module UPS Liebert 80kVA (Gudang UPG)', 'SUP', 'Vertiv', 'EXL S1 80kVA', 'Gudang MATSC Rak C1', 3, 2, 'Unit', 4200000, 730, 30, 'Kipas UPS Liebert rata-rata usia pakai 2 tahun.', '');
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }

@@ -2,6 +2,7 @@ import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { calcNextServiceDue } from '../durability.js';
+import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 
 const router = express.Router();
 
@@ -28,14 +29,20 @@ function safeParseJson(str, fallback) {
   }
 }
 
-// GET /api/schedules (SQL-filtered + server-side paginated + summary counts)
+// GET /api/schedules (Tenant-scoped + server-side paginated + summary counts)
 router.get('/', requireAuth, (req, res) => {
   const { category = '', status = '', equipment_id = '', search = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const today = new Date().toISOString().slice(0, 10);
   const in7Days = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
 
   const conditions = [];
   const params = [];
+
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
 
   if (category && category !== 'ALL') {
     conditions.push('e.category = ?');
@@ -81,9 +88,12 @@ router.get('/', requireAuth, (req, res) => {
       e.name AS equipment_name,
       e.category AS equipment_category,
       e.location AS equipment_location,
-      e.status AS equipment_status
+      e.status AS equipment_status,
+      b.code AS branch_code,
+      b.name AS branch_name
     FROM pm_schedules p
     JOIN equipment e ON e.id = p.equipment_id
+    LEFT JOIN branches b ON b.id = e.branch_id
     ${where}
     ORDER BY p.is_active DESC, p.next_due_date ASC
   `;
@@ -105,14 +115,18 @@ router.get('/', requireAuth, (req, res) => {
   });
 
   if (isPaginated) {
+    const cntWhere = branchScope ? 'WHERE e.branch_id = ?' : '';
+    const cntParams = branchScope ? [today, today, in7Days, in7Days, branchScope] : [today, today, in7Days, in7Days];
     const counts = db.prepare(`
       SELECT
         COUNT(*) AS all_count,
-        SUM(CASE WHEN is_active = 1 AND next_due_date < ? THEN 1 ELSE 0 END) AS overdue,
-        SUM(CASE WHEN is_active = 1 AND next_due_date >= ? AND next_due_date <= ? THEN 1 ELSE 0 END) AS due_soon,
-        SUM(CASE WHEN is_active = 1 AND next_due_date > ? THEN 1 ELSE 0 END) AS on_track
-      FROM pm_schedules
-    `).get(today, today, in7Days, in7Days);
+        SUM(CASE WHEN p.is_active = 1 AND p.next_due_date < ? THEN 1 ELSE 0 END) AS overdue,
+        SUM(CASE WHEN p.is_active = 1 AND p.next_due_date >= ? AND p.next_due_date <= ? THEN 1 ELSE 0 END) AS due_soon,
+        SUM(CASE WHEN p.is_active = 1 AND p.next_due_date > ? THEN 1 ELSE 0 END) AS on_track
+      FROM pm_schedules p
+      JOIN equipment e ON e.id = p.equipment_id
+      ${cntWhere}
+    `).get(...cntParams);
 
     return res.json({
       items: rows,
@@ -133,10 +147,15 @@ router.get('/', requireAuth, (req, res) => {
 });
 
 // POST /api/schedules
-router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const b = req.body || {};
   if (!b.equipment_id || !b.title || !b.frequency_type || !b.next_due_date) {
     return res.status(400).json({ error: 'Alat, judul jadwal, frekuensi, dan tanggal jatuh tempo wajib diisi.' });
+  }
+  const eq = db.prepare('SELECT branch_id FROM equipment WHERE id = ?').get(Number(b.equipment_id));
+  if (!eq) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, eq.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat membuat jadwal PM untuk peralatan cabang lain.' });
   }
   const intervalDays = b.frequency_type === 'CUSTOM'
     ? Math.max(1, Number(b.interval_days) || 30)
@@ -169,10 +188,13 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
 });
 
 // PUT /api/schedules/:id
-router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM pm_schedules WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT p.*, e.branch_id FROM pm_schedules p JOIN equipment e ON e.id = p.equipment_id WHERE p.id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Jadwal PM tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengubah jadwal PM milik cabang lain.' });
+  }
 
   const b = req.body || {};
   const freq = b.frequency_type ?? existing.frequency_type;
@@ -210,11 +232,14 @@ router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) =
   res.json({ ...updated, checklist: safeParseJson(updated.checklist, []) });
 });
 
-// POST /api/schedules/:id/complete (Quick complete PM -> creates maintenance log + advances next_due_date)
-router.post('/:id/complete', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+// POST /api/schedules/:id/complete
+router.post('/:id/complete', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
-  const sched = db.prepare('SELECT * FROM pm_schedules WHERE id = ?').get(id);
+  const sched = db.prepare('SELECT p.*, e.branch_id FROM pm_schedules p JOIN equipment e ON e.id = p.equipment_id WHERE p.id = ?').get(id);
   if (!sched) return res.status(404).json({ error: 'Jadwal PM tidak ditemukan.' });
+  if (!hasBranchAccess(req, sched.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat mengeksekusi jadwal PM milik cabang lain.' });
+  }
 
   const b = req.body || {};
   const doneDate = (b.done_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
@@ -351,9 +376,14 @@ router.post('/:id/complete', requireAuth, requireRole('admin', 'technician'), (r
 });
 
 // DELETE /api/schedules/:id
-router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const info = db.prepare('DELETE FROM pm_schedules WHERE id = ?').run(Number(req.params.id));
-  if (info.changes === 0) return res.status(404).json({ error: 'Jadwal PM tidak ditemukan.' });
+router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT p.id, e.branch_id FROM pm_schedules p JOIN equipment e ON e.id = p.equipment_id WHERE p.id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Jadwal PM tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus jadwal PM milik cabang lain.' });
+  }
+  db.prepare('DELETE FROM pm_schedules WHERE id = ?').run(id);
   res.json({ message: 'Jadwal PM berhasil dihapus.' });
 });
 

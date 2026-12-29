@@ -1,4 +1,4 @@
-export type Role = 'admin' | 'technician' | 'viewer';
+export type Role = 'hq_admin' | 'hq_viewer' | 'branch_admin' | 'branch_lead' | 'technician' | 'viewer';
 export type EquipmentCategory = 'COM' | 'NAV' | 'SUR' | 'ATM' | 'SUP';
 export type EquipmentStatus = 'NORMAL' | 'DEGRADED' | 'MAINTENANCE' | 'FAULT' | 'DECOMMISSIONED';
 export type MaintenanceType = 'PREVENTIVE' | 'CORRECTIVE' | 'CALIBRATION' | 'INSPECTION' | 'INSTALLATION';
@@ -7,12 +7,38 @@ export type PartDisposition = 'SCRAP' | 'KIRIM_REPAIR' | 'KALIBRASI' | 'DISIMPAN
 export type FrequencyType = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'SEMIANNUAL' | 'ANNUAL' | 'CUSTOM';
 export type DocType = 'FOTO_ALAT' | 'FOTO_KERUSAKAN' | 'FOTO_PERBAIKAN' | 'BERITA_ACARA' | 'MANUAL' | 'KALIBRASI' | 'LAINNYA';
 
+export interface Branch {
+  id: number;
+  code: string;
+  name: string;
+  region: string;
+  address: string;
+  phone: string;
+  email: string;
+  manager_name: string;
+  is_active: number;
+  created_at?: string;
+  equipment_total?: number;
+  equipment_normal?: number;
+  equipment_fault?: number;
+  equipment_attention?: number;
+  availability_pct?: number;
+  user_count?: number;
+  pm_overdue?: number;
+  low_stock_count?: number;
+}
+
 export interface User {
   id: number;
   username: string;
   full_name: string;
   nip: string;
   role: Role;
+  branch_id?: number | null;
+  branch_code?: string | null;
+  branch_name?: string | null;
+  branch_region?: string | null;
+  is_hq?: boolean;
   unit: string;
   is_active?: number;
   created_at?: string;
@@ -30,10 +56,14 @@ export interface AppSettings {
   company_logo?: string;
   company_profile_doc?: string;
   company_profile_doc_name?: string;
+  hide_demo_accounts?: boolean;
 }
 
 export interface Equipment {
   id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
   code: string;
   name: string;
   category: EquipmentCategory;
@@ -90,6 +120,8 @@ export interface MaintenanceLog {
   equipment_name?: string;
   equipment_category?: EquipmentCategory;
   equipment_location?: string;
+  branch_code?: string;
+  branch_name?: string;
   parts_replaced_count?: number;
   attachments_count?: number;
   replaced_parts?: Partial<PartReplacement>[];
@@ -97,6 +129,9 @@ export interface MaintenanceLog {
 
 export interface SparePart {
   id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
   part_code: string;
   part_number: string;
   name: string;
@@ -150,6 +185,8 @@ export interface PartReplacement {
   equipment_name?: string;
   equipment_category?: EquipmentCategory;
   equipment_location?: string;
+  branch_code?: string;
+  branch_name?: string;
   spare_part_code?: string;
   maintenance_wo?: string;
 }
@@ -171,6 +208,8 @@ export interface PmSchedule {
   equipment_category?: EquipmentCategory;
   equipment_location?: string;
   equipment_status?: EquipmentStatus;
+  branch_code?: string;
+  branch_name?: string;
   due_status?: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' | 'INACTIVE';
 }
 
@@ -228,6 +267,8 @@ export interface EquipmentOption {
   category: EquipmentCategory;
   location: string;
   status: EquipmentStatus;
+  branch_id?: number;
+  branch_code?: string;
 }
 
 export interface EquipmentDetailResponse {

@@ -33,7 +33,8 @@ import { Pagination } from '../components/Pagination';
 import { EquipmentPicker } from '../components/EquipmentPicker';
 
 export function PartsPage() {
-  const { canEdit, isAdmin, user, settings } = useAuth();
+  const { canEdit, isAdmin, isHq, activeBranchId, user, settings } = useAuth();
+  const showBranchBadge = isHq && activeBranchId === 'ALL';
   const [tab, setTab] = useState<'durability' | 'replacements' | 'inventory'>('durability');
 
   // Shared pagination + search per active tab
@@ -519,7 +520,12 @@ export function PartsPage() {
                           </p>
                         </td>
                         <td className="px-3 py-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {showBranchBadge && r.branch_code && (
+                              <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                                {r.branch_code}
+                              </span>
+                            )}
                             {r.equipment_category && <CategoryBadge category={r.equipment_category} />}
                             <Link to={`/equipment/${r.equipment_id}`} className="font-mono text-xs font-bold text-[#0B2545] hover:underline">
                               {r.equipment_code}
@@ -613,9 +619,16 @@ export function PartsPage() {
                     <tr key={r.id} className="hover:bg-slate-50/70">
                       <td className="whitespace-nowrap px-3 py-2 font-mono">{formatDate(r.replacement_date)}</td>
                       <td className="px-3 py-2">
-                        <Link to={`/equipment/${r.equipment_id}`} className="font-mono text-xs font-bold text-sky-700 hover:underline">
-                          {r.equipment_code}
-                        </Link>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {showBranchBadge && r.branch_code && (
+                            <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                              {r.branch_code}
+                            </span>
+                          )}
+                          <Link to={`/equipment/${r.equipment_id}`} className="font-mono text-xs font-bold text-sky-700 hover:underline">
+                            {r.equipment_code}
+                          </Link>
+                        </div>
                         <p className="max-w-[160px] truncate text-[10px] text-slate-500">{r.equipment_name}</p>
                       </td>
                       <td className="max-w-[220px] px-3 py-2">
@@ -703,7 +716,12 @@ export function PartsPage() {
                     return (
                       <tr key={sp.id} className={isLow ? 'bg-rose-50/35' : 'hover:bg-slate-50/60'}>
                         <td className="px-3 py-2">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {showBranchBadge && sp.branch_code && (
+                              <span className="rounded bg-[#0B2545] px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                                {sp.branch_code}
+                              </span>
+                            )}
                             <CategoryBadge category={sp.category} />
                             <span className="font-mono text-xs font-bold text-[#0B2545]">{sp.part_code}</span>
                           </div>

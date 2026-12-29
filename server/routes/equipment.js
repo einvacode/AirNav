@@ -2,39 +2,55 @@ import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { enrichDurability } from '../durability.js';
+import { hasBranchAccess, resolveBranchScope, resolveTargetBranchId } from '../tenant.js';
 
 const router = express.Router();
 
-// GET /api/equipment/options?search=...&limit=30 (Lightweight searchable picker for thousands of equipment)
+// GET /api/equipment/options?search=...&limit=30 (Tenant-scoped lightweight picker)
 router.get('/options', requireAuth, (req, res) => {
   const search = String(req.query.search || '').trim();
   const limit = Math.min(100, Math.max(5, Number(req.query.limit) || 30));
+  const branchScope = resolveBranchScope(req);
+  const conds = [];
+  const params = [];
+
+  if (branchScope) {
+    conds.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
   if (search) {
     const q = `%${search}%`;
-    const rows = db.prepare(`
-      SELECT id, code, name, category, location, status
-      FROM equipment
-      WHERE code LIKE ? OR name LIKE ? OR serial_number LIKE ? OR location LIKE ?
-      ORDER BY CASE WHEN UPPER(code) LIKE UPPER(?) THEN 0 ELSE 1 END, code ASC
-      LIMIT ?
-    `).all(q, q, q, q, `${search}%`, limit);
-    return res.json(rows);
+    conds.push('(e.code LIKE ? OR e.name LIKE ? OR e.serial_number LIKE ? OR e.location LIKE ?)');
+    params.push(q, q, q, q);
   }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const order = search
+    ? 'ORDER BY CASE WHEN UPPER(e.code) LIKE UPPER(?) THEN 0 ELSE 1 END, e.code ASC'
+    : 'ORDER BY e.category ASC, e.code ASC';
+  if (search) params.push(`${search}%`);
+
   const rows = db.prepare(`
-    SELECT id, code, name, category, location, status
-    FROM equipment
-    ORDER BY category ASC, code ASC
+    SELECT e.id, e.code, e.name, e.category, e.location, e.status, e.branch_id, b.code AS branch_code
+    FROM equipment e
+    LEFT JOIN branches b ON b.id = e.branch_id
+    ${where}
+    ${order}
     LIMIT ?
-  `).all(limit);
+  `).all(...params, limit);
   res.json(rows);
 });
 
-// GET /api/equipment (Supports fast server-side pagination when ?page= or ?limit= is given)
+// GET /api/equipment (Tenant-scoped + server-side pagination)
 router.get('/', requireAuth, (req, res) => {
   const { search = '', category = '', status = '', page, limit } = req.query;
+  const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
 
+  if (branchScope) {
+    conditions.push('e.branch_id = ?');
+    params.push(branchScope);
+  }
   if (search) {
     conditions.push('(e.code LIKE ? OR e.name LIKE ? OR e.serial_number LIKE ? OR e.brand LIKE ? OR e.model LIKE ? OR e.location LIKE ? OR e.asset_number LIKE ?)');
     const q = `%${search}%`;
@@ -57,9 +73,16 @@ router.get('/', requireAuth, (req, res) => {
 
   const total = db.prepare(`SELECT COUNT(*) AS c FROM equipment e ${where}`).get(...params).c;
 
+  const baseSql = `
+    SELECT e.*, b.code AS branch_code, b.name AS branch_name
+    FROM equipment e
+    LEFT JOIN branches b ON b.id = e.branch_id
+    ${where}
+    ORDER BY e.category ASC, e.code ASC
+  `;
   const rows = isPaginated
-    ? db.prepare(`SELECT e.* FROM equipment e ${where} ORDER BY e.category ASC, e.code ASC LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
-    : db.prepare(`SELECT e.* FROM equipment e ${where} ORDER BY e.category ASC, e.code ASC`).all(...params);
+    ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSql).all(...params);
 
   // Batch-load aggregated stats ONLY for the visible rows (eliminates N+1 subqueries!)
   if (rows.length > 0) {
@@ -103,31 +126,42 @@ router.get('/', requireAuth, (req, res) => {
   res.json(rows);
 });
 
-// GET /api/equipment/lookup?code=... (for QR scan / quick search)
+// GET /api/equipment/lookup?q=... (Tenant-scoped QR/code lookup)
 router.get('/lookup', requireAuth, (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ error: 'Parameter pencarian kosong.' });
 
-  // Support scanning full URL like http://.../equipment/5
+  let eq = null;
   const idMatch = q.match(/\/equipment\/(\d+)/);
   if (idMatch) {
-    const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(idMatch[1]));
-    if (eq) return res.json(eq);
+    eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(idMatch[1]));
   }
-
-  const eq = db
-    .prepare('SELECT * FROM equipment WHERE UPPER(code) = UPPER(?) OR UPPER(serial_number) = UPPER(?) OR UPPER(asset_number) = UPPER(?)')
-    .get(q, q, q);
+  if (!eq) {
+    eq = db
+      .prepare('SELECT * FROM equipment WHERE UPPER(code) = UPPER(?) OR UPPER(serial_number) = UPPER(?) OR UPPER(asset_number) = UPPER(?)')
+      .get(q, q, q);
+  }
   if (!eq) return res.status(404).json({ error: `Alat dengan kode/SN "${q}" tidak ditemukan.` });
+  if (!hasBranchAccess(req, eq.branch_id)) {
+    return res.status(403).json({ error: 'Peralatan ini milik cabang/lokasi lain.' });
+  }
   res.json(eq);
 });
 
-// GET /api/equipment/:id (Full equipment history card + unified timeline)
+// GET /api/equipment/:id (Tenant-checked full history card)
 router.get('/:id', requireAuth, (req, res) => {
   const id = Number(req.params.id);
-  const equipment = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  const equipment = db.prepare(`
+    SELECT e.*, b.code AS branch_code, b.name AS branch_name
+    FROM equipment e
+    LEFT JOIN branches b ON b.id = e.branch_id
+    WHERE e.id = ?
+  `).get(id);
   if (!equipment) {
     return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  }
+  if (!hasBranchAccess(req, equipment.branch_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki akses ke peralatan milik cabang lain.' });
   }
 
   const maintenanceRaw = db.prepare(`
@@ -280,20 +314,28 @@ router.get('/:id', requireAuth, (req, res) => {
 });
 
 // POST /api/equipment
-router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const b = req.body || {};
   if (!b.code || !b.name || !b.category || !b.location) {
     return res.status(400).json({ error: 'Kode alat, nama alat, kategori, dan lokasi wajib diisi.' });
   }
+  let targetBranchId = resolveTargetBranchId(req, b.branch_id);
+  if (!targetBranchId) {
+    const first = db.prepare('SELECT id FROM branches ORDER BY id ASC LIMIT 1').get();
+    targetBranchId = first ? first.id : null;
+  }
+  const branchRow = targetBranchId ? db.prepare('SELECT name FROM branches WHERE id = ?').get(targetBranchId) : null;
+
   try {
     const info = db.prepare(`
       INSERT INTO equipment (
-        code, name, category, sub_category, brand, model, serial_number, asset_number,
+        branch_id, code, name, category, sub_category, brand, model, serial_number, asset_number,
         location, unit_branch, status, purchase_date, purchase_price, vendor, po_number,
         warranty_until, install_date, commissioning_date, ba_install_number, expected_life_years,
         frequency, power_rating, specs_notes, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
+      targetBranchId,
       String(b.code).trim().toUpperCase(),
       String(b.name).trim(),
       b.category,
@@ -303,7 +345,7 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
       b.serial_number || '',
       b.asset_number || '',
       String(b.location).trim(),
-      b.unit_branch || 'Cabang Utama',
+      b.unit_branch || branchRow?.name || 'Cabang Utama',
       b.status || 'NORMAL',
       b.purchase_date || null,
       Number(b.purchase_price) || 0,
@@ -330,22 +372,27 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
 });
 
 // PUT /api/equipment/:id
-router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki akses untuk mengubah peralatan milik cabang lain.' });
+  }
 
   const b = req.body || {};
+  const nextBranchId = req.user.role === 'hq_admin' && b.branch_id ? Number(b.branch_id) : existing.branch_id;
   try {
     db.prepare(`
       UPDATE equipment SET
-        code = ?, name = ?, category = ?, sub_category = ?, brand = ?, model = ?,
+        branch_id = ?, code = ?, name = ?, category = ?, sub_category = ?, brand = ?, model = ?,
         serial_number = ?, asset_number = ?, location = ?, unit_branch = ?, status = ?,
         purchase_date = ?, purchase_price = ?, vendor = ?, po_number = ?, warranty_until = ?,
         install_date = ?, commissioning_date = ?, ba_install_number = ?, expected_life_years = ?,
         frequency = ?, power_rating = ?, specs_notes = ?, updated_at = datetime('now', 'localtime')
       WHERE id = ?
     `).run(
+      nextBranchId,
       b.code ? String(b.code).trim().toUpperCase() : existing.code,
       b.name !== undefined ? String(b.name).trim() : existing.name,
       b.category ?? existing.category,
@@ -381,11 +428,15 @@ router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) =
   }
 });
 
-// DELETE /api/equipment/:id (Admin only)
-router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
+// DELETE /api/equipment/:id (HQ Admin or Branch Admin for own branch)
+router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
   const id = Number(req.params.id);
-  const info = db.prepare('DELETE FROM equipment WHERE id = ?').run(id);
-  if (info.changes === 0) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  const existing = db.prepare('SELECT branch_id FROM equipment WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menghapus peralatan milik cabang lain.' });
+  }
+  db.prepare('DELETE FROM equipment WHERE id = ?').run(id);
   res.json({ message: 'Peralatan berhasil dihapus.' });
 });
 

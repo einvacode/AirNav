@@ -2,6 +2,7 @@ import express from 'express';
 import ExcelJS from 'exceljs';
 import { db } from '../db.js';
 import { requireAuth } from '../auth.js';
+import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 
 const router = express.Router();
 
@@ -16,17 +17,21 @@ function styleHeaderRow(row) {
 router.get('/export/equipment.xlsx', requireAuth, async (req, res) => {
   try {
     const { category = '', status = '' } = req.query;
+    const branchScope = resolveBranchScope(req);
     const conds = [];
     const params = [];
-    if (category && category !== 'ALL') { conds.push('category = ?'); params.push(category); }
-    if (status && status !== 'ALL') { conds.push('status = ?'); params.push(status); }
+    if (branchScope) { conds.push('e.branch_id = ?'); params.push(branchScope); }
+    if (category && category !== 'ALL') { conds.push('e.category = ?'); params.push(category); }
+    if (status && status !== 'ALL') { conds.push('e.status = ?'); params.push(status); }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
     const rows = db.prepare(`
-      SELECT e.*,
+      SELECT e.*, b.code AS branch_code, b.name AS branch_name,
         (SELECT COUNT(*) FROM maintenance_logs m WHERE m.equipment_id = e.id) AS total_maint,
         (SELECT COUNT(*) FROM part_replacements r WHERE r.equipment_id = e.id) AS total_parts
-      FROM equipment e ${where} ORDER BY category, code
+      FROM equipment e
+      LEFT JOIN branches b ON b.id = e.branch_id
+      ${where} ORDER BY b.code, e.category, e.code
     `).all(...params);
 
     const wb = new ExcelJS.Workbook();
@@ -34,6 +39,7 @@ router.get('/export/equipment.xlsx', requireAuth, async (req, res) => {
     const ws = wb.addWorksheet('Daftar Peralatan');
 
     ws.columns = [
+      { header: 'Cabang', key: 'branch_code', width: 10 },
       { header: 'Kode Alat', key: 'code', width: 16 },
       { header: 'Kategori', key: 'category', width: 10 },
       { header: 'Nama Peralatan', key: 'name', width: 34 },
@@ -77,8 +83,10 @@ router.get('/export/equipment.xlsx', requireAuth, async (req, res) => {
 router.get('/export/maintenance.xlsx', requireAuth, async (req, res) => {
   try {
     const { category = '', type = '', equipment_id = '', date_from = '', date_to = '' } = req.query;
+    const branchScope = resolveBranchScope(req);
     const conds = [];
     const params = [];
+    if (branchScope) { conds.push('e.branch_id = ?'); params.push(branchScope); }
     if (category && category !== 'ALL') { conds.push('e.category = ?'); params.push(category); }
     if (type && type !== 'ALL') { conds.push('m.type = ?'); params.push(type); }
     if (equipment_id) { conds.push('m.equipment_id = ?'); params.push(Number(equipment_id)); }
@@ -87,9 +95,10 @@ router.get('/export/maintenance.xlsx', requireAuth, async (req, res) => {
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
     const rows = db.prepare(`
-      SELECT m.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category
+      SELECT m.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category, b.code AS branch_code
       FROM maintenance_logs m
       JOIN equipment e ON e.id = m.equipment_id
+      LEFT JOIN branches b ON b.id = e.branch_id
       ${where}
       ORDER BY m.start_date DESC
     `).all(...params);
@@ -99,6 +108,7 @@ router.get('/export/maintenance.xlsx', requireAuth, async (req, res) => {
     const ws = wb.addWorksheet('Riwayat Pemeliharaan');
 
     ws.columns = [
+      { header: 'Cabang', key: 'branch_code', width: 10 },
       { header: 'No. Work Order', key: 'work_order_no', width: 16 },
       { header: 'Tanggal Mulai', key: 'start_date', width: 18 },
       { header: 'Tanggal Selesai', key: 'end_date', width: 18 },
@@ -135,22 +145,27 @@ router.get('/export/maintenance.xlsx', requireAuth, async (req, res) => {
 router.get('/export/parts.xlsx', requireAuth, async (req, res) => {
   try {
     const { equipment_id = '', date_from = '', date_to = '' } = req.query;
+    const branchScope = resolveBranchScope(req);
     const conds = [];
     const params = [];
+    if (branchScope) { conds.push('e.branch_id = ?'); params.push(branchScope); }
     if (equipment_id) { conds.push('r.equipment_id = ?'); params.push(Number(equipment_id)); }
     if (date_from) { conds.push('r.replacement_date >= ?'); params.push(date_from); }
     if (date_to) { conds.push('r.replacement_date <= ?'); params.push(date_to); }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
 
     const replacements = db.prepare(`
-      SELECT r.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category
+      SELECT r.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category, b.code AS branch_code
       FROM part_replacements r
       JOIN equipment e ON e.id = r.equipment_id
+      LEFT JOIN branches b ON b.id = e.branch_id
       ${where}
       ORDER BY r.replacement_date DESC
     `).all(...params);
 
-    const inventory = db.prepare('SELECT * FROM spare_parts ORDER BY category, part_code').all();
+    const inventory = branchScope
+      ? db.prepare('SELECT sp.*, b.code AS branch_code FROM spare_parts sp LEFT JOIN branches b ON b.id = sp.branch_id WHERE sp.branch_id = ? ORDER BY sp.category, sp.part_code').all(branchScope)
+      : db.prepare('SELECT sp.*, b.code AS branch_code FROM spare_parts sp LEFT JOIN branches b ON b.id = sp.branch_id ORDER BY b.code, sp.category, sp.part_code').all();
 
     const wb = new ExcelJS.Workbook();
     wb.creator = 'SIPAL AirNav';
@@ -209,6 +224,9 @@ router.get('/export/equipment-card/:id.xlsx', requireAuth, async (req, res) => {
     const id = Number(req.params.id);
     const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
     if (!eq) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+    if (!hasBranchAccess(req, eq.branch_id)) {
+      return res.status(403).json({ error: 'Anda tidak memiliki akses ke kartu peralatan cabang lain.' });
+    }
 
     const maintenance = db.prepare('SELECT * FROM maintenance_logs WHERE equipment_id = ? ORDER BY start_date DESC').all(id);
     const replacements = db.prepare('SELECT * FROM part_replacements WHERE equipment_id = ? ORDER BY replacement_date DESC').all(id);
