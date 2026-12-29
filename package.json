@@ -1,0 +1,19 @@
+{
+  "name": "airnav-sipal",
+  "version": "1.0.0",
+  "description": "SIPAL AirNav - Sistem Informasi Pemeliharaan & Riwayat Peralatan CNS-ATM AirNav Indonesia",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch server/index.js",
+    "start": "node server/index.js",
+    "client:dev": "npm --prefix client run dev",
+    "build": "npm --prefix client run build"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "multer": "^1.4.5-lts.2",
+    "qrcode": "^1.5.4"
+  }
+}

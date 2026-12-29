@@ -1,0 +1,85 @@
+import express from 'express';
+import cors from 'cors';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { initDatabase, UPLOADS_DIR } from './db.js';
+import authRoutes from './routes/auth.js';
+import dashboardRoutes from './routes/dashboard.js';
+import equipmentRoutes from './routes/equipment.js';
+import maintenanceRoutes from './routes/maintenance.js';
+import partsRoutes from './routes/parts.js';
+import schedulesRoutes from './routes/schedules.js';
+import attachmentsRoutes from './routes/attachments.js';
+import reportsRoutes from './routes/reports.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLIENT_DIST = path.resolve(__dirname, '..', 'client', 'dist');
+
+initDatabase();
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+
+app.use(cors());
+app.use(express.json({ limit: '10mb' }));
+
+// Static uploaded attachments
+app.use('/uploads', express.static(UPLOADS_DIR));
+
+// API routes
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok', app: 'SIPAL AirNav', time: new Date().toISOString() });
+});
+
+app.use('/api/auth', authRoutes);
+app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/equipment', equipmentRoutes);
+app.use('/api/maintenance', maintenanceRoutes);
+app.use('/api/parts', partsRoutes);
+app.use('/api/schedules', schedulesRoutes);
+app.use('/api/attachments', attachmentsRoutes);
+app.use('/api/reports', reportsRoutes);
+
+// Serve built frontend in production / LAN mode
+if (fs.existsSync(CLIENT_DIST)) {
+  app.use(express.static(CLIENT_DIST));
+  app.get('/{*splat}', (req, res, next) => {
+    if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) return next();
+    res.sendFile(path.join(CLIENT_DIST, 'index.html'));
+  });
+}
+
+// Global error handler
+app.use((err, req, res, next) => {
+  console.error('[Server Error]', err);
+  res.status(500).json({ error: err.message || 'Terjadi kesalahan pada server.' });
+});
+
+function getLanIps() {
+  const nets = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        ips.push(net.address);
+      }
+    }
+  }
+  return ips;
+}
+
+app.listen(PORT, HOST, () => {
+  console.log(`\n=======================================================`);
+  console.log(`  SIPAL AirNav — Sistem Pemeliharaan Peralatan CNS-ATM`);
+  console.log(`=======================================================`);
+  console.log(`  Lokal : http://localhost:${PORT}`);
+  const lanIps = getLanIps();
+  if (lanIps.length > 0) {
+    lanIps.forEach((ip) => console.log(`  LAN   : http://${ip}:${PORT}`));
+  }
+  console.log(`=======================================================\n`);
+});

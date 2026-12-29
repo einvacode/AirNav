@@ -1,0 +1,591 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { hashPassword } from './auth.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+export const UPLOADS_DIR = path.join(ROOT_DIR, 'uploads');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const DB_PATH = path.join(DATA_DIR, 'airnav.db');
+export const db = new DatabaseSync(DB_PATH);
+
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+export function initDatabase() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      nip TEXT DEFAULT '',
+      role TEXT NOT NULL CHECK(role IN ('admin', 'technician', 'viewer')),
+      unit TEXT DEFAULT 'Teknik CNS-ATM',
+      password_hash TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS equipment (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('COM', 'NAV', 'SUR', 'ATM', 'SUP')),
+      sub_category TEXT DEFAULT '',
+      brand TEXT DEFAULT '',
+      model TEXT DEFAULT '',
+      serial_number TEXT DEFAULT '',
+      asset_number TEXT DEFAULT '',
+      location TEXT NOT NULL,
+      unit_branch TEXT DEFAULT 'Cabang Utama',
+      status TEXT NOT NULL DEFAULT 'NORMAL' CHECK(status IN ('NORMAL', 'DEGRADED', 'MAINTENANCE', 'FAULT', 'DECOMMISSIONED')),
+      purchase_date TEXT,
+      purchase_price REAL DEFAULT 0,
+      vendor TEXT DEFAULT '',
+      po_number TEXT DEFAULT '',
+      warranty_until TEXT,
+      install_date TEXT,
+      commissioning_date TEXT,
+      ba_install_number TEXT DEFAULT '',
+      expected_life_years INTEGER DEFAULT 10,
+      frequency TEXT DEFAULT '',
+      power_rating TEXT DEFAULT '',
+      specs_notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS pm_schedules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      frequency_type TEXT NOT NULL CHECK(frequency_type IN ('DAILY', 'WEEKLY', 'MONTHLY', 'QUARTERLY', 'SEMIANNUAL', 'ANNUAL', 'CUSTOM')),
+      interval_days INTEGER NOT NULL,
+      checklist TEXT DEFAULT '[]',
+      last_done_date TEXT,
+      next_due_date TEXT NOT NULL,
+      assigned_to TEXT DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS maintenance_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      schedule_id INTEGER REFERENCES pm_schedules(id) ON DELETE SET NULL,
+      work_order_no TEXT DEFAULT '',
+      type TEXT NOT NULL CHECK(type IN ('PREVENTIVE', 'CORRECTIVE', 'CALIBRATION', 'INSPECTION', 'INSTALLATION')),
+      title TEXT NOT NULL,
+      start_date TEXT NOT NULL,
+      end_date TEXT,
+      downtime_minutes INTEGER DEFAULT 0,
+      symptoms TEXT DEFAULT '',
+      root_cause TEXT DEFAULT '',
+      actions_taken TEXT NOT NULL,
+      measurements TEXT DEFAULT '',
+      condition_before TEXT DEFAULT 'NORMAL',
+      condition_after TEXT DEFAULT 'NORMAL',
+      technician_name TEXT NOT NULL,
+      supervisor_name TEXT DEFAULT '',
+      cost REAL DEFAULT 0,
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS spare_parts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      part_code TEXT UNIQUE NOT NULL,
+      part_number TEXT NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('COM', 'NAV', 'SUR', 'ATM', 'SUP', 'GENERAL')),
+      brand TEXT DEFAULT '',
+      compatible_equipment TEXT DEFAULT '',
+      storage_location TEXT DEFAULT '',
+      stock_qty INTEGER NOT NULL DEFAULT 0,
+      min_stock INTEGER NOT NULL DEFAULT 2,
+      unit TEXT NOT NULL DEFAULT 'Unit',
+      unit_price REAL DEFAULT 0,
+      notes TEXT DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS part_replacements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      maintenance_id INTEGER REFERENCES maintenance_logs(id) ON DELETE SET NULL,
+      spare_part_id INTEGER REFERENCES spare_parts(id) ON DELETE SET NULL,
+      replacement_date TEXT NOT NULL,
+      part_name TEXT NOT NULL,
+      part_number TEXT DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 1,
+      unit TEXT DEFAULT 'Unit',
+      old_serial_number TEXT DEFAULT '',
+      new_serial_number TEXT DEFAULT '',
+      reason TEXT NOT NULL DEFAULT 'RUSAK' CHECK(reason IN ('RUSAK', 'UMUR_PAKAI', 'PREVENTIVE', 'UPGRADE', 'LAINNYA')),
+      old_part_disposition TEXT DEFAULT 'DISIMPAN' CHECK(old_part_disposition IN ('SCRAP', 'KIRIM_REPAIR', 'KALIBRASI', 'DISIMPAN')),
+      unit_cost REAL DEFAULT 0,
+      technician_name TEXT NOT NULL,
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      spare_part_id INTEGER NOT NULL REFERENCES spare_parts(id) ON DELETE CASCADE,
+      movement_type TEXT NOT NULL CHECK(movement_type IN ('IN', 'OUT', 'ADJUST')),
+      quantity INTEGER NOT NULL,
+      reference_type TEXT DEFAULT 'MANUAL',
+      reference_id INTEGER,
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      maintenance_id INTEGER REFERENCES maintenance_logs(id) ON DELETE CASCADE,
+      doc_type TEXT NOT NULL CHECK(doc_type IN ('FOTO_ALAT', 'FOTO_KERUSAKAN', 'FOTO_PERBAIKAN', 'BERITA_ACARA', 'MANUAL', 'KALIBRASI', 'LAINNYA')),
+      title TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      stored_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL,
+      uploaded_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      uploaded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_equipment_category ON equipment(category);
+    CREATE INDEX IF NOT EXISTS idx_equipment_status ON equipment(status);
+    CREATE INDEX IF NOT EXISTS idx_maint_equipment ON maintenance_logs(equipment_id);
+    CREATE INDEX IF NOT EXISTS idx_maint_start_date ON maintenance_logs(start_date);
+    CREATE INDEX IF NOT EXISTS idx_part_rep_equipment ON part_replacements(equipment_id);
+    CREATE INDEX IF NOT EXISTS idx_part_rep_date ON part_replacements(replacement_date);
+    CREATE INDEX IF NOT EXISTS idx_pm_due ON pm_schedules(next_due_date);
+  `);
+
+  seedInitialData();
+}
+
+function addDays(baseDate, offsetDays) {
+  const d = new Date(baseDate);
+  d.setDate(d.getDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+function seedInitialData() {
+  const userCount = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
+  if (userCount > 0) return;
+
+  db.exec('BEGIN');
+  try {
+    seedInitialDataBody();
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
+}
+
+function seedInitialDataBody() {
+
+  // Settings
+  const insertSetting = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
+  insertSetting.run('org_name', 'Perum LPPNPI (AirNav Indonesia)');
+  insertSetting.run('branch_name', 'Kantor Cabang Utama — Divisi Teknik CNS-ATM');
+  insertSetting.run('branch_code', 'WIII / CGK');
+
+  // Users
+  const insertUser = db.prepare(`
+    INSERT INTO users (username, full_name, nip, role, unit, password_hash)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  const adminId = insertUser.run('admin', 'Budi Santoso, S.T.', 'AN-19880412-001', 'admin', 'Manajer Teknik CNS-ATM', hashPassword('admin123')).lastInsertRowid;
+  const tech1Id = insertUser.run('teknisi', 'Andi Pratama, A.Md.T.', 'AN-19940720-042', 'technician', 'Teknisi CNS-ATM Senior', hashPassword('teknisi123')).lastInsertRowid;
+  insertUser.run('viewer', 'Ir. Hendra Wijaya', 'AN-19820115-009', 'viewer', 'Supervisor Operasi & Kesiapan', hashPassword('viewer123'));
+
+  // Equipment seed covering all 5 AirNav categories
+  const insertEq = db.prepare(`
+    INSERT INTO equipment (
+      code, name, category, sub_category, brand, model, serial_number, asset_number,
+      location, unit_branch, status, purchase_date, purchase_price, vendor, po_number,
+      warranty_until, install_date, commissioning_date, ba_install_number, expected_life_years,
+      frequency, power_rating, specs_notes, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const eq1 = insertEq.run(
+    'COM-VHF-001', 'VHF Transceiver TWR Main 118.1 MHz', 'COM', 'VHF Air-Ground TX/RX',
+    'Rohde & Schwarz', 'Series 4200 (XU4200)', 'RS-4200-883412', 'BMN-2021-COM-0101',
+    'Gedung TX/RX Utama - Rak COM-01', 'Cabang Utama', 'NORMAL',
+    '2021-03-15', 385000000, 'PT. Elektronika Aviasi Nusantara', 'PO/AN/2021/0314',
+    '2024-03-15', '2021-06-10', '2021-06-22', 'BA-SAT/COM/2021/018', 12,
+    '118.100 MHz (AM 8.33/25 kHz)', '50 Watt RF / 220V AC + 28V DC',
+    'Main Tower frequency transceiver dengan proteksi VoIP ED-137 & redundant DC supply.', adminId
+  ).lastInsertRowid;
+
+  const eq2 = insertEq.run(
+    'COM-VCCS-001', 'Voice Communication Control System (VCCS)', 'COM', 'VCCS',
+    'Frequentis', 'VCS 3020X Rel. 8', 'FRQ-3020X-55102', 'BMN-2022-COM-0205',
+    'Ruang Server Tower Lt. 3 - Rak VCCS-A', 'Cabang Utama', 'NORMAL',
+    '2022-01-20', 4250000000, 'PT. Frequentis Indonesia', 'PO/AN/2022/0045',
+    '2025-01-20', '2022-05-12', '2022-06-05', 'BA-SAT/COM/2022/009', 15,
+    'VoIP ED-137 / Analog / E1', 'Dual Redundant 48V DC',
+    '24 Working Positions (TWR & APP), Dual Central Switch A/B.', adminId
+  ).lastInsertRowid;
+
+  const eq3 = insertEq.run(
+    'NAV-DVOR-001', 'DVOR / DME Station Main', 'NAV', 'DVOR + HP-DME',
+    'Leonardo / Selex', 'DVOR 1150A / DME 1118A', 'SLX-1150A-20981', 'BMN-2020-NAV-0012',
+    'Site Navigasi Utara (Counterpoise Shelter)', 'Cabang Utama', 'DEGRADED',
+    '2020-07-10', 6800000000, 'PT. Naviga Sistem Indonesia', 'PO/AN/2020/0711',
+    '2023-07-10', '2020-11-04', '2020-12-18', 'BA-FLIGHTCHECK/NAV/2020/041', 15,
+    '113.600 MHz / Ch 83X', '100W Carrier / 1000W DME Peak',
+    'TX-1 beroperasi normal, TX-2 standby dalam pemantauan kestabilan modulasi 30Hz.', adminId
+  ).lastInsertRowid;
+
+  const eq4 = insertEq.run(
+    'NAV-ILS-001', 'ILS Localizer & Glide Path RWY 07R', 'NAV', 'ILS Cat I',
+    'Indra Navia', 'Normarc 7000B', 'IND-NM7000-77412', 'BMN-2023-NAV-0088',
+    'Runway 07R Localizer Shelter & GP Shelter', 'Cabang Utama', 'NORMAL',
+    '2023-02-14', 5950000000, 'PT. Indra Aviasi Solusi', 'PO/AN/2023/0112',
+    '2026-02-14', '2023-06-19', '2023-07-28', 'BA-COMM/NAV/2023/022', 15,
+    'LOC 109.900 MHz / GP 333.800 MHz', '25W Dual Transmitter',
+    'Dual transmitter + dual monitor configuration, kalibrasi terakhir lulus Cat-I.', adminId
+  ).lastInsertRowid;
+
+  const eq5 = insertEq.run(
+    'SUR-MSSR-001', 'Monopulse Secondary Surveillance Radar (MSSR)', 'SUR', 'MSSR Mode-S',
+    'Thales', 'RSM970S Mode-S', 'THL-RSM970-33091', 'BMN-2019-SUR-0004',
+    'Radar Head Tower Barat', 'Cabang Utama', 'MAINTENANCE',
+    '2019-05-08', 12500000000, 'PT. Thales Indonesia', 'PO/AN/2019/0490',
+    '2022-05-08', '2019-10-15', '2019-12-02', 'BA-SAT/SUR/2019/014', 15,
+    '1030 MHz TX / 1090 MHz RX', '1.5 kW Solid State',
+    'Sedang dalam inspeksi rotary joint & motor drive antenna Channel B.', adminId
+  ).lastInsertRowid;
+
+  const eq6 = insertEq.run(
+    'SUR-ADSB-001', 'ADS-B Ground Station Dual Redundant', 'SUR', 'ADS-B 1090ES',
+    'Indra', 'GSA-1090 Dual', 'IND-ADSB-90451', 'BMN-2024-SUR-0031',
+    'Shelter Radar & Rooftop Gedung Operasi', 'Cabang Utama', 'NORMAL',
+    '2024-01-18', 1850000000, 'PT. Indra Aviasi Solusi', 'PO/AN/2024/0023',
+    '2027-01-18', '2024-04-08', '2024-05-03', 'BA-SAT/SUR/2024/007', 12,
+    '1090 MHz Extended Squitter', '48V DC / 150 Watt',
+    'Output ASTERIX Cat-021 terhubung langsung ke ATM System.', adminId
+  ).lastInsertRowid;
+
+  const eq7 = insertEq.run(
+    'ATM-AMHS-001', 'AMHS / AFTN Message Handling Server Cluster', 'ATM', 'AMHS / AFTN',
+    'IDS AirNav / HPE', 'CRONOS AMHS + DL380 Gen10', 'HPE-CZ214408K1', 'BMN-2023-ATM-0019',
+    'Data Center Gedung Operasi - Rak DC-04', 'Cabang Utama', 'NORMAL',
+    '2023-04-05', 2400000000, 'PT. Sistem Data Penerbangan', 'PO/AN/2023/0309',
+    '2026-04-05', '2023-07-11', '2023-08-01', 'BA-SAT/ATM/2023/011', 8,
+    'TCP/IP Redundant Fiber', 'Dual PSU 800W',
+    'Cluster Node A & Node B active-standby, backup harian otomatis ke NAS.', adminId
+  ).lastInsertRowid;
+
+  const eq8 = insertEq.run(
+    'SUP-UPS-001', 'UPS 40 kVA Online Double Conversion (CNS Main)', 'SUP', 'UPS 3-Phase',
+    'Socomec', 'Masterys GP4 40kVA', 'SOC-GP4-40-66128', 'BMN-2021-SUP-0055',
+    'Ruang Power House Lt. 1', 'Cabang Utama', 'NORMAL',
+    '2021-08-12', 495000000, 'PT. Daya Utama Mandiri', 'PO/AN/2021/0819',
+    '2024-08-12', '2021-10-02', '2021-10-15', 'BA-COMM/SUP/2021/033', 10,
+    '50 Hz / 3-Phase 380V', '40 kVA / 36 kW (40x 12V 100Ah)',
+    'Back-up beban kritis COM & ATM, bank baterai 40 unit VRLA 100Ah.', adminId
+  ).lastInsertRowid;
+
+  const eq9 = insertEq.run(
+    'SUP-GEN-001', 'Genset Standby 250 kVA AMF/ATS', 'SUP', 'Generator Set',
+    'Perkins / Stamford', '1506A-E88TAG3', 'PRK-250-910234', 'BMN-2020-SUP-0011',
+    'Gedung Power House - Ruang Genset', 'Cabang Utama', 'NORMAL',
+    '2020-02-20', 820000000, 'PT. Energi Prima Nusantara', 'PO/AN/2020/0198',
+    '2023-02-20', '2020-05-14', '2020-06-01', 'BA-COMM/SUP/2020/017', 15,
+    '50 Hz / 1500 RPM', '250 kVA Prime / 275 kVA Standby',
+    'Auto start < 10 detik saat PLN padam, tangki solar harian 1000L.', adminId
+  ).lastInsertRowid;
+
+  // Spare parts inventory
+  const insertPart = db.prepare(`
+    INSERT INTO spare_parts (
+      part_code, part_number, name, category, brand, compatible_equipment,
+      storage_location, stock_qty, min_stock, unit, unit_price, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const sp1 = insertPart.run(
+    'SP-COM-001', 'RS-6144.8000.02', 'RF Power Amplifier Module 50W VHF', 'COM',
+    'Rohde & Schwarz', 'Series 4200 (XU4200 / XT4200)', 'Gudang CNS - Rak A1',
+    2, 2, 'Modul', 48500000, 'Modul PA siap pakai, simpan pada kantong ESD.'
+  ).lastInsertRowid;
+
+  const sp2 = insertPart.run(
+    'SP-COM-002', 'RS-6144.7100.00', 'Cooling Fan Assembly Series 4200', 'COM',
+    'Rohde & Schwarz', 'Series 4200 All Variants', 'Gudang CNS - Rak A2',
+    5, 3, 'Pcs', 2400000, 'Kipas pendingin rear panel.'
+  ).lastInsertRowid;
+
+  const sp3 = insertPart.run(
+    'SP-NAV-001', 'SLX-MSG-30HZ-04', 'Modulation Signal Generator Board (MSG)', 'NAV',
+    'Leonardo / Selex', 'DVOR 1150A', 'Gudang CNS - Rak B1',
+    1, 2, 'Modul', 62000000, 'Stok kritis — ajukan pengadaan tambahan.'
+  ).lastInsertRowid;
+
+  const sp4 = insertPart.run(
+    'SP-SUR-001', 'THL-RJ-970S-01', 'Rotary Joint Bearing & Seal Kit', 'SUR',
+    'Thales', 'RSM970S Antenna Pedestal', 'Gudang Radar - Rak C1',
+    1, 2, 'Set', 34000000, 'Untuk overhaul pedestal MSSR.'
+  ).lastInsertRowid;
+
+  const sp5 = insertPart.run(
+    'SP-ATM-001', 'HPE-872479-B21', 'SAS Enterprise HDD 1.2TB 10K 2.5" Hot-Plug', 'ATM',
+    'HPE', 'ProLiant DL380 Gen10 (AMHS/AFTN)', 'Gudang DC - Rak D2',
+    4, 2, 'Unit', 5800000, 'Spare RAID-10 cluster server.'
+  ).lastInsertRowid;
+
+  const sp6 = insertPart.run(
+    'SP-SUP-001', 'VRLA-12V-100AH', 'Baterai VRLA Deep Cycle 12V 100Ah', 'SUP',
+    'Yuasa / Panasonic', 'UPS Socomec 40kVA', 'Gudang Power - Rak E1',
+    6, 8, 'Unit', 3150000, 'Stok di bawah batas minimum untuk penggantian bank.'
+  ).lastInsertRowid;
+
+  const sp7 = insertPart.run(
+    'SP-SUP-002', 'PRK-2654407', 'Oil Filter & Fuel Filter Kit Perkins 1506A', 'SUP',
+    'Perkins', 'Genset 250 kVA', 'Gudang Power - Rak E2',
+    4, 2, 'Set', 1950000, 'Filter perawatan berkala 250 jam operasi.'
+  ).lastInsertRowid;
+
+  // Today reference for realistic recent dates
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  // PM Schedules (some overdue, some due soon, some healthy)
+  const insertPm = db.prepare(`
+    INSERT INTO pm_schedules (
+      equipment_id, title, frequency_type, interval_days, checklist,
+      last_done_date, next_due_date, assigned_to, is_active, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+  `);
+
+  const pm1 = insertPm.run(
+    eq1, 'Pemeliharaan Bulanan VHF TX/RX 118.1 MHz', 'MONTHLY', 30,
+    JSON.stringify(['Ukur TX Output Power (target 50W ±1dB)', 'Ukur VSWR Antena (< 1.5)', 'Cek Kedalaman Modulasi AM (85%)', 'Bersihkan Filter Udara & Cek Kipas', 'Cek Tegangan Backup DC 28V']),
+    fmt(-26), fmt(4), 'Andi Pratama, A.Md.T.', 'Lakukan pada jam trafik rendah dengan koordinasi ATC.'
+  ).lastInsertRowid;
+
+  const pm2 = insertPm.run(
+    eq3, 'Ground Check & Pengukuran Parameter DVOR/DME', 'MONTHLY', 30,
+    JSON.stringify(['Ukur Bearing Accuracy 8 Radial', 'Cek Modulasi 30Hz AM & FM (30% ±2%)', 'Cek Ident Morse Code & Level', 'Cek Suhu Shelter & AC Presisi', 'Ukur TX Power Carrier & Sideband']),
+    fmt(-34), fmt(-4), 'Andi Pratama, A.Md.T.', 'TERLAMBAT — segera jadwalkan ground check bersama supervisor.'
+  ).lastInsertRowid;
+
+  insertPm.run(
+    eq4, 'Inspeksi Mingguan Shelter & Parameter Monitor ILS', 'WEEKLY', 7,
+    JSON.stringify(['Catat DDM & SDM Course/Clearance Monitor', 'Cek Indikator Normal di Remote Status Unit', 'Periksa Kondisi Antena Array & Area Kritis', 'Cek Kondisi Baterai Backup Shelter']),
+    fmt(-5), fmt(2), 'Andi Pratama, A.Md.T.', 'Koordinasi dengan Unit AMC sebelum masuk area runway.'
+  );
+
+  insertPm.run(
+    eq5, 'Pemeliharaan Triwulanan Pedestal & TX MSSR', 'QUARTERLY', 90,
+    JSON.stringify(['Inspeksi Level Oli Gearbox & Rotary Joint', 'Ukur Peak TX Power 1030 MHz', 'Cek Sensitivitas Receiver 1090 MHz', 'Bersihkan Slip Ring & Filter Kabinet']),
+    fmt(-92), fmt(-2), 'Budi Santoso, S.T.', 'Sedang berjalan pada tiket pemeliharaan aktif.'
+  );
+
+  insertPm.run(
+    eq7, 'Audit Harian Kesehatan Cluster & Backup AMHS', 'WEEKLY', 7,
+    JSON.stringify(['Cek Status RAID & Smart Health Disk', 'Verifikasi Sinkronisasi Node A/B', 'Verifikasi Log Queue Message & Backup NAS', 'Cek Suhu Rak Server Data Center']),
+    fmt(-2), fmt(5), 'Andi Pratama, A.Md.T.', 'Pastikan tidak ada queue pesan AFTN/AMHS tertahan.'
+  );
+
+  insertPm.run(
+    eq8, 'Inspeksi Bulanan UPS 40kVA & Uji Tegangan Baterai', 'MONTHLY', 30,
+    JSON.stringify(['Ukur Tegangan & Impedansi tiap blok baterai', 'Cek Beban per Phase (R/S/T)', 'Cek Log Alarm Event UPS', 'Bersihkan Debu Ventilasi & Cek Suhu Ruang']),
+    fmt(-14), fmt(16), 'Andi Pratama, A.Md.T.', 'Ganti baterai jika tegangan float < 13.0V atau kembung.'
+  );
+
+  insertPm.run(
+    eq9, 'Warming-Up Mingguan & Cek Fluida Genset 250kVA', 'WEEKLY', 7,
+    JSON.stringify(['Warming up 15 menit tanpa beban / simulasi beban', 'Cek Level Oli Mesin & Air Radiator', 'Cek Level Solar Tangki Harian (>75%)', 'Cek Tegangan Baterai Starter 24V']),
+    fmt(-4), fmt(3), 'Andi Pratama, A.Md.T.', 'Catat hour meter setiap selesai warming-up.'
+  );
+
+  // Maintenance logs & Part Replacements
+  const insertMaint = db.prepare(`
+    INSERT INTO maintenance_logs (
+      equipment_id, schedule_id, work_order_no, type, title, start_date, end_date,
+      downtime_minutes, symptoms, root_cause, actions_taken, measurements,
+      condition_before, condition_after, technician_name, supervisor_name, cost, notes, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertRep = db.prepare(`
+    INSERT INTO part_replacements (
+      equipment_id, maintenance_id, spare_part_id, replacement_date, part_name, part_number,
+      quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+      unit_cost, technician_name, notes, created_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertMove = db.prepare(`
+    INSERT INTO stock_movements (spare_part_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  // Log 1: VHF Cooling fan & RF check
+  const m1 = insertMaint.run(
+    eq1, null, 'WO-2026-0142', 'CORRECTIVE', 'Penggantian Kipas Pendingin & Verifikasi TX Power VHF 118.1 MHz',
+    fmt(-75) + 'T09:00', fmt(-75) + 'T11:30', 45,
+    'Alarm Fan Fault muncul di panel depan, suhu PA naik ke 58°C.',
+    'Bearing kipas pendingin rear panel aus akibat operasi 24/7 selama > 4 tahun.',
+    'Alihkan operasi ke VHF Standby, ganti modul Cooling Fan Assembly baru, bersihkan heatsink PA, uji pancar dummy load dan antena.',
+    'TX Power: 49.8 W | VSWR: 1.18 | Modulasi AM: 86% | Suhu PA setelah ganti: 39°C',
+    'DEGRADED', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.', 2400000,
+    'Alat kembali beroperasi normal tanpa gangguan komunikasi ATC.', tech1Id
+  ).lastInsertRowid;
+
+  const r1 = insertRep.run(
+    eq1, m1, sp2, fmt(-75), 'Cooling Fan Assembly Series 4200', 'RS-6144.7100.00',
+    1, 'Pcs', 'FAN-RS-2021-0091', 'FAN-RS-2026-4412', 'RUSAK', 'SCRAP',
+    2400000, 'Andi Pratama, A.Md.T.', 'Diganti saat penanganan alarm Fan Fault.', tech1Id
+  ).lastInsertRowid;
+  insertMove.run(sp2, 'OUT', 1, 'REPLACEMENT', r1, 'Penggantian part pada COM-VHF-001', tech1Id);
+
+  // Log 2: VHF PM
+  insertMaint.run(
+    eq1, pm1, 'WO-2026-0211', 'PREVENTIVE', 'Pemeliharaan Berkala Bulanan VHF TX/RX 118.1 MHz',
+    fmt(-26) + 'T08:30', fmt(-26) + 'T09:45', 0,
+    'Pemeliharaan rutin sesuai jadwal bulanan.',
+    '-',
+    'Pengukuran RF power, VSWR, deviasi frekuensi, kedalaman modulasi, pembersihan filter rak, dan pengecekan catu daya DC backup.',
+    'TX Power: 50.1 W | VSWR: 1.15 | Freq Error: +12 Hz | DC Supply: 27.6 V',
+    'NORMAL', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Ir. Hendra Wijaya', 0,
+    'Semua parameter masuk batas toleransi ICAO Annex 10.', tech1Id
+  );
+
+  // Log 3: DVOR Corrective + MSG Board investigation
+  const m3 = insertMaint.run(
+    eq3, null, 'WO-2026-0198', 'CORRECTIVE', 'Penanganan Alarm Modulasi 30Hz pada DVOR TX-2',
+    fmt(-42) + 'T13:15', fmt(-42) + 'T17:40', 0,
+    'Monitor 1 & 2 mencatat fluktuasi modulasi 30Hz pada TX-2 (transfer otomatis ke TX-1).',
+    'Degradasi komponen kapasitor & osilator pada Modulation Signal Generator Board TX-2.',
+    'Mengganti MSG Board TX-2 dengan unit spare dari gudang, melakukan alignment phase dan ground check sementara. TX-1 tetap Main, TX-2 dalam observasi.',
+    'TX-1 Bearing Err: +0.3° | TX-2 Bearing Err: +0.8° | Modulasi 30Hz: 29.8%',
+    'FAULT', 'DEGRADED', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.', 62000000,
+    'Menunggu jadwal flight check konfirmasi untuk mengembalikan status penuh.', tech1Id
+  ).lastInsertRowid;
+
+  const r2 = insertRep.run(
+    eq3, m3, sp3, fmt(-42), 'Modulation Signal Generator Board (MSG)', 'SLX-MSG-30HZ-04',
+    1, 'Modul', 'SLX-MSG-2020-0118', 'SLX-MSG-2025-0782', 'RUSAK', 'KIRIM_REPAIR',
+    62000000, 'Andi Pratama, A.Md.T.', 'Modul lama dikirim ke vendor untuk perbaikan/re-kalibrasi.', tech1Id
+  ).lastInsertRowid;
+  insertMove.run(sp3, 'OUT', 1, 'REPLACEMENT', r2, 'Penggantian MSG Board pada NAV-DVOR-001', tech1Id);
+
+  // Log 4: ILS Calibration
+  insertMaint.run(
+    eq4, null, 'WO-2026-0175', 'CALIBRATION', 'Kalibrasi Berkala (Flight Calibration) ILS RWY 07R',
+    fmt(-55) + 'T06:00', fmt(-55) + 'T11:00', 120,
+    'Jadwal kalibrasi berkala 6 bulanan bersama Balai Kalibrasi Fasilitas Penerbangan.',
+    '-',
+    'Pelaksanaan ground alignment dan dukungan flight check pesawat kalibrasi untuk Localizer & Glide Path RWY 07R.',
+    'LOC Alignment: 0.002 DDM | GP Angle: 3.00° | Width: 0.71° — LULUS CAT I',
+    'NORMAL', 'NORMAL', 'Budi Santoso, S.T.', 'Ir. Hendra Wijaya', 0,
+    'Sertifikat kalibrasi berlaku 180 hari ke depan.', adminId
+  );
+
+  // Log 5: MSSR Active Maintenance
+  insertMaint.run(
+    eq5, null, 'WO-2026-0244', 'PREVENTIVE', 'Overhaul Rotary Joint & Inspeksi Motor Drive Antena MSSR',
+    fmt(-2) + 'T07:30', null, 180,
+    'Ditemukan getaran halus dan peningkatan arus motor drive Channel B saat pemeliharaan triwulanan.',
+    'Seal & bearing rotary joint menunjukkan keausan sesuai umur operasi 6 tahun.',
+    'Pembongkaran pedestal cover, penggantian seal & bearing kit rotary joint, pelumasan ulang gearbox, pengujian putaran 12 RPM.',
+    'Motor Current Ch-A: 4.2 A | Ch-B (sebelum): 5.9 A | VSWR: 1.22',
+    'DEGRADED', 'MAINTENANCE', 'Budi Santoso, S.T.', 'Ir. Hendra Wijaya', 34000000,
+    'NOTAM telah diterbitkan; ADS-B mengambil alih cakupan surveillance primer sementara.', adminId
+  );
+
+  // Log 6: AMHS Disk replacement
+  const m6 = insertMaint.run(
+    eq7, null, 'WO-2026-0220', 'CORRECTIVE', 'Penggantian Hard Disk Bay-3 (Predictive Failure) Server AMHS Node B',
+    fmt(-19) + 'T10:15', fmt(-19) + 'T12:00', 0,
+    'iLO Alert: Predictive Failure pada Physical Drive Bay 3 Node B.',
+    'Bad sector meningkat pada HDD SAS yang telah beroperasi sejak 2023.',
+    'Hot-swap HDD Bay 3 dengan spare part SAS 1.2TB 10K baru, pantau proses rebuild RAID-10 hingga 100% Optimal tanpa downtime operasional.',
+    'RAID Status: Optimal | Rebuild Time: 82 menit | Temp Disk: 33°C',
+    'DEGRADED', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.', 5800000,
+    'Tidak ada gangguan trafik pesan AFTN/AMHS.', tech1Id
+  ).lastInsertRowid;
+
+  const r3 = insertRep.run(
+    eq7, m6, sp5, fmt(-19), 'SAS Enterprise HDD 1.2TB 10K 2.5" Hot-Plug', 'HPE-872479-B21',
+    1, 'Unit', 'HPE-DISK-2304198', 'HPE-DISK-2601884', 'PREVENTIVE', 'SCRAP',
+    5800000, 'Andi Pratama, A.Md.T.', 'Predictive failure HDD diganti sebelum rusak total.', tech1Id
+  ).lastInsertRowid;
+  insertMove.run(sp5, 'OUT', 1, 'REPLACEMENT', r3, 'Penggantian HDD Node B pada ATM-AMHS-001', tech1Id);
+
+  // Log 7: UPS Battery Replacement
+  const m7 = insertMaint.run(
+    eq8, null, 'WO-2026-0160', 'CORRECTIVE', 'Penggantian 4 Unit Baterai VRLA Lemah pada Bank Baterai UPS 40kVA',
+    fmt(-63) + 'T09:00', fmt(-63) + 'T13:30', 0,
+    'Hasil uji beban dan pengukuran impedansi menemukan 4 blok baterai (No. 14, 15, 29, 30) drop tegangan.',
+    'Umur pakai baterai mendekati 4.5 tahun dan siklus discharge akibat pemadaman PLN.',
+    'Bypass manual sesuai SOP, penggantian 4 unit baterai 12V 100Ah baru, balancing tegangan string, uji transfer simulasi normal.',
+    'String Voltage: 542.4 V DC | Load: 48% | Backup estimasi: 52 menit',
+    'DEGRADED', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.', 12600000,
+    'Disarankan pengadaan penggantian menyeluruh 1 bank (40 unit) di tahun anggaran berikutnya.', tech1Id
+  ).lastInsertRowid;
+
+  const r4 = insertRep.run(
+    eq8, m7, sp6, fmt(-63), 'Baterai VRLA Deep Cycle 12V 100Ah', 'VRLA-12V-100AH',
+    4, 'Unit', 'BAT-2021-014..030', 'BAT-2025-881..884', 'UMUR_PAKAI', 'SCRAP',
+    3150000, 'Andi Pratama, A.Md.T.', '4 blok baterai drop tegangan telah diganti.', tech1Id
+  ).lastInsertRowid;
+  insertMove.run(sp6, 'OUT', 4, 'REPLACEMENT', r4, 'Penggantian 4 baterai UPS pada SUP-UPS-001', tech1Id);
+
+  // Log 8: Genset PM + Filter replacement
+  const m8 = insertMaint.run(
+    eq9, null, 'WO-2026-0231', 'PREVENTIVE', 'Servis Berkala 250 Jam Operasi & Penggantian Filter Genset 250kVA',
+    fmt(-11) + 'T08:00', fmt(-11) + 'T11:00', 0,
+    'Hour meter mencapai interval servis 250 jam.',
+    '-',
+    'Penggantian oli mesin 15W-40, penggantian oil filter & fuel filter, pengecekan belt alternator, uji start otomatis AMF.',
+    'Hour Meter: 1254 Jam | Oil Pressure: 4.6 Bar | Freq: 50.0 Hz | Volt: 382 V',
+    'NORMAL', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.', 1950000,
+    'Genset siap penuh untuk backup darurat.', tech1Id
+  ).lastInsertRowid;
+
+  const r5 = insertRep.run(
+    eq9, m8, sp7, fmt(-11), 'Oil Filter & Fuel Filter Kit Perkins 1506A', 'PRK-2654407',
+    1, 'Set', 'FLT-2025-1000H', 'FLT-2026-1250H', 'PREVENTIVE', 'SCRAP',
+    1950000, 'Andi Pratama, A.Md.T.', 'Servis rutin 250 jam.', tech1Id
+  ).lastInsertRowid;
+  insertMove.run(sp7, 'OUT', 1, 'REPLACEMENT', r5, 'Servis rutin pada SUP-GEN-001', tech1Id);
+
+  // Log 9: ADS-B Inspection
+  insertMaint.run(
+    eq6, null, 'WO-2026-0238', 'INSPECTION', 'Inspeksi Rutin & Verifikasi Output ASTERIX Cat-021 ADS-B',
+    fmt(-7) + 'T14:00', fmt(-7) + 'T15:15', 0,
+    'Inspeksi berkala pasca hujan deras untuk memastikan tidak ada rembesan konektor antena.',
+    '-',
+    'Pengecekan sealant konektor N-Type antena 1090MHz, cek GPS lock 12 satelit, verifikasi kontinuitas paket ASTERIX ke ATM.',
+    'GPS Lock: 12/12 | Receiver Sens: -91 dBm | Packet Loss: 0.00%',
+    'NORMAL', 'NORMAL', 'Andi Pratama, A.Md.T.', 'Ir. Hendra Wijaya', 0,
+    'Kondisi fisik shelter dan antena sangat baik.', tech1Id
+  );
+}

@@ -1,0 +1,260 @@
+import express from 'express';
+import { db } from '../db.js';
+import { requireAuth, requireRole } from '../auth.js';
+
+const router = express.Router();
+
+function addDaysStr(dateStr, days) {
+  const d = new Date(dateStr.slice(0, 10) + 'T00:00:00');
+  d.setDate(d.getDate() + Number(days || 30));
+  return d.toISOString().slice(0, 10);
+}
+
+// GET /api/maintenance
+router.get('/', requireAuth, (req, res) => {
+  const { search = '', type = '', category = '', equipment_id = '', date_from = '', date_to = '' } = req.query;
+  const conditions = [];
+  const params = [];
+
+  if (search) {
+    conditions.push('(m.title LIKE ? OR m.work_order_no LIKE ? OR m.actions_taken LIKE ? OR m.technician_name LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q, q);
+  }
+  if (type && type !== 'ALL') {
+    conditions.push('m.type = ?');
+    params.push(type);
+  }
+  if (category && category !== 'ALL') {
+    conditions.push('e.category = ?');
+    params.push(category);
+  }
+  if (equipment_id) {
+    conditions.push('m.equipment_id = ?');
+    params.push(Number(equipment_id));
+  }
+  if (date_from) {
+    conditions.push('substr(m.start_date, 1, 10) >= ?');
+    params.push(date_from);
+  }
+  if (date_to) {
+    conditions.push('substr(m.start_date, 1, 10) <= ?');
+    params.push(date_to);
+  }
+
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db.prepare(`
+    SELECT
+      m.*,
+      e.code AS equipment_code,
+      e.name AS equipment_name,
+      e.category AS equipment_category,
+      e.location AS equipment_location,
+      (SELECT COUNT(*) FROM part_replacements r WHERE r.maintenance_id = m.id) AS parts_replaced_count,
+      (SELECT COUNT(*) FROM attachments a WHERE a.maintenance_id = m.id) AS attachments_count
+    FROM maintenance_logs m
+    JOIN equipment e ON e.id = m.equipment_id
+    ${where}
+    ORDER BY m.start_date DESC, m.id DESC
+  `).all(...params);
+
+  res.json(rows);
+});
+
+// POST /api/maintenance
+router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+  const b = req.body || {};
+  if (!b.equipment_id || !b.type || !b.title || !b.start_date || !b.actions_taken) {
+    return res.status(400).json({ error: 'Alat, jenis, judul, tanggal mulai, dan tindakan pemeliharaan wajib diisi.' });
+  }
+
+  const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(b.equipment_id));
+  if (!eq) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+
+  const workOrderNo = b.work_order_no?.trim() || `WO-${new Date().getFullYear()}-${String(Date.now()).slice(-4)}`;
+  const technicianName = b.technician_name?.trim() || req.user.full_name;
+  const conditionBefore = b.condition_before || eq.status;
+  const conditionAfter = b.condition_after || 'NORMAL';
+
+  try {
+    db.exec('BEGIN');
+
+    const info = db.prepare(`
+      INSERT INTO maintenance_logs (
+        equipment_id, schedule_id, work_order_no, type, title, start_date, end_date,
+        downtime_minutes, symptoms, root_cause, actions_taken, measurements,
+        condition_before, condition_after, technician_name, supervisor_name, cost, notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      Number(b.equipment_id),
+      b.schedule_id ? Number(b.schedule_id) : null,
+      workOrderNo,
+      b.type,
+      String(b.title).trim(),
+      b.start_date,
+      b.end_date || null,
+      Number(b.downtime_minutes) || 0,
+      b.symptoms || '',
+      b.root_cause || '',
+      String(b.actions_taken).trim(),
+      b.measurements || '',
+      conditionBefore,
+      conditionAfter,
+      technicianName,
+      b.supervisor_name || '',
+      Number(b.cost) || 0,
+      b.notes || '',
+      req.user.id
+    );
+
+    const maintId = info.lastInsertRowid;
+
+    // Optionally update equipment status
+    if (b.update_equipment_status !== false && ['NORMAL', 'DEGRADED', 'MAINTENANCE', 'FAULT'].includes(conditionAfter)) {
+      db.prepare("UPDATE equipment SET status = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+        .run(conditionAfter, Number(b.equipment_id));
+    }
+
+    // Optionally advance linked PM schedule
+    if (b.schedule_id) {
+      const sched = db.prepare('SELECT * FROM pm_schedules WHERE id = ?').get(Number(b.schedule_id));
+      if (sched) {
+        const doneDate = String(b.start_date).slice(0, 10);
+        const nextDue = addDaysStr(doneDate, sched.interval_days);
+        db.prepare('UPDATE pm_schedules SET last_done_date = ?, next_due_date = ? WHERE id = ?')
+          .run(doneDate, nextDue, sched.id);
+      }
+    }
+
+    // Optionally insert inline part replacements
+    if (Array.isArray(b.part_replacements) && b.part_replacements.length > 0) {
+      const repStmt = db.prepare(`
+        INSERT INTO part_replacements (
+          equipment_id, maintenance_id, spare_part_id, replacement_date, part_name, part_number,
+          quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+          unit_cost, technician_name, notes, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const moveStmt = db.prepare(`
+        INSERT INTO stock_movements (spare_part_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+        VALUES (?, 'OUT', ?, 'REPLACEMENT', ?, ?, ?)
+      `);
+
+      for (const pr of b.part_replacements) {
+        if (!pr.part_name && !pr.spare_part_id) continue;
+        let partName = pr.part_name || '';
+        let partNumber = pr.part_number || '';
+        let unit = pr.unit || 'Unit';
+        let unitCost = Number(pr.unit_cost) || 0;
+        const qty = Math.max(1, Number(pr.quantity) || 1);
+        const sparePartId = pr.spare_part_id ? Number(pr.spare_part_id) : null;
+
+        if (sparePartId) {
+          const sp = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(sparePartId);
+          if (sp) {
+            if (!partName) partName = sp.name;
+            if (!partNumber) partNumber = sp.part_number;
+            if (!pr.unit) unit = sp.unit;
+            if (!pr.unit_cost) unitCost = sp.unit_price;
+            const newQty = Math.max(0, sp.stock_qty - qty);
+            db.prepare("UPDATE spare_parts SET stock_qty = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+              .run(newQty, sparePartId);
+          }
+        }
+
+        const repInfo = repStmt.run(
+          Number(b.equipment_id),
+          maintId,
+          sparePartId,
+          String(b.start_date).slice(0, 10),
+          partName,
+          partNumber,
+          qty,
+          unit,
+          pr.old_serial_number || '',
+          pr.new_serial_number || '',
+          pr.reason || 'RUSAK',
+          pr.old_part_disposition || 'DISIMPAN',
+          unitCost,
+          technicianName,
+          pr.notes || '',
+          req.user.id
+        );
+
+        if (sparePartId) {
+          moveStmt.run(sparePartId, qty, repInfo.lastInsertRowid, `Pergantian part pada ${eq.code} (${workOrderNo})`, req.user.id);
+        }
+      }
+    }
+
+    db.exec('COMMIT');
+
+    const created = db.prepare(`
+      SELECT m.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category
+      FROM maintenance_logs m
+      JOIN equipment e ON e.id = m.equipment_id
+      WHERE m.id = ?
+    `).get(maintId);
+    res.status(201).json(created);
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch {}
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/maintenance/:id
+router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM maintenance_logs WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Log pemeliharaan tidak ditemukan.' });
+
+  const b = req.body || {};
+  db.prepare(`
+    UPDATE maintenance_logs SET
+      work_order_no = ?, type = ?, title = ?, start_date = ?, end_date = ?,
+      downtime_minutes = ?, symptoms = ?, root_cause = ?, actions_taken = ?, measurements = ?,
+      condition_before = ?, condition_after = ?, technician_name = ?, supervisor_name = ?,
+      cost = ?, notes = ?
+    WHERE id = ?
+  `).run(
+    b.work_order_no ?? existing.work_order_no,
+    b.type ?? existing.type,
+    b.title ?? existing.title,
+    b.start_date ?? existing.start_date,
+    b.end_date !== undefined ? (b.end_date || null) : existing.end_date,
+    b.downtime_minutes !== undefined ? Number(b.downtime_minutes) || 0 : existing.downtime_minutes,
+    b.symptoms ?? existing.symptoms,
+    b.root_cause ?? existing.root_cause,
+    b.actions_taken ?? existing.actions_taken,
+    b.measurements ?? existing.measurements,
+    b.condition_before ?? existing.condition_before,
+    b.condition_after ?? existing.condition_after,
+    b.technician_name ?? existing.technician_name,
+    b.supervisor_name ?? existing.supervisor_name,
+    b.cost !== undefined ? Number(b.cost) || 0 : existing.cost,
+    b.notes ?? existing.notes,
+    id
+  );
+
+  if (b.update_equipment_status && b.condition_after && ['NORMAL', 'DEGRADED', 'MAINTENANCE', 'FAULT'].includes(b.condition_after)) {
+    db.prepare("UPDATE equipment SET status = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+      .run(b.condition_after, existing.equipment_id);
+  }
+
+  const updated = db.prepare(`
+    SELECT m.*, e.code AS equipment_code, e.name AS equipment_name, e.category AS equipment_category
+    FROM maintenance_logs m
+    JOIN equipment e ON e.id = m.equipment_id
+    WHERE m.id = ?
+  `).get(id);
+  res.json(updated);
+});
+
+// DELETE /api/maintenance/:id
+router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const info = db.prepare('DELETE FROM maintenance_logs WHERE id = ?').run(Number(req.params.id));
+  if (info.changes === 0) return res.status(404).json({ error: 'Log pemeliharaan tidak ditemukan.' });
+  res.json({ message: 'Log pemeliharaan berhasil dihapus.' });
+});
+
+export default router;

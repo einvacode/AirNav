@@ -1,0 +1,191 @@
+import React, { useState } from 'react';
+import { NavLink, useNavigate } from 'react-router-dom';
+import {
+  LayoutDashboard,
+  Radio,
+  Wrench,
+  Package,
+  CalendarClock,
+  QrCode,
+  FileBarChart2,
+  Users,
+  LogOut,
+  Search,
+  Menu,
+  X,
+  Radar,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { ROLE_LABELS } from '../lib/constants';
+import { api } from '../lib/api';
+import type { Equipment } from '../types';
+
+const NAV_ITEMS = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/equipment', label: 'Daftar Peralatan', icon: Radio },
+  { to: '/maintenance', label: 'Riwayat Pemeliharaan', icon: Wrench },
+  { to: '/parts', label: 'Ganti Part & Stok', icon: Package },
+  { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
+  { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
+  { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
+  { to: '/settings', label: 'Pengguna & Cabang', icon: Users },
+];
+
+export function Layout({ children }: { children: React.ReactNode }) {
+  const { user, settings, logout } = useAuth();
+  const navigate = useNavigate();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [quickCode, setQuickCode] = useState('');
+  const [quickErr, setQuickErr] = useState('');
+
+  const handleQuickLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickCode.trim()) return;
+    setQuickErr('');
+    try {
+      const eq = await api.get<Equipment>(`/equipment/lookup?q=${encodeURIComponent(quickCode.trim())}`);
+      setQuickCode('');
+      navigate(`/equipment/${eq.id}`);
+    } catch (err: any) {
+      setQuickErr(err.message || 'Alat tidak ditemukan');
+      setTimeout(() => setQuickErr(''), 3500);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen bg-[#f4f7fb]">
+      {/* Mobile backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-950/50 lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`no-print fixed inset-y-0 left-0 z-40 flex w-64 flex-col bg-[#0B2545] text-slate-200 transition-transform duration-200 lg:static lg:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Brand */}
+        <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-lg shadow-sky-900/40">
+              <Radar className="h-6 w-6" />
+            </div>
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-base font-extrabold tracking-tight text-white">SIPAL</span>
+                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                  AirNav
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">CNS-ATM AssetCare</p>
+            </div>
+          </div>
+          <button
+            className="rounded-lg p-1 text-slate-400 hover:text-white lg:hidden"
+            onClick={() => setSidebarOpen(false)}
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                onClick={() => setSidebarOpen(false)}
+                className={({ isActive }) =>
+                  `flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
+                    isActive
+                      ? 'bg-sky-500/20 text-sky-300 shadow-xs ring-1 ring-sky-400/30'
+                      : 'text-slate-300 hover:bg-white/5 hover:text-white'
+                  }`
+                }
+              >
+                <Icon className="h-[18px] w-[18px] shrink-0" />
+                <span>{item.label}</span>
+              </NavLink>
+            );
+          })}
+        </nav>
+
+        {/* User Footer */}
+        <div className="border-t border-white/10 p-4">
+          <div className="mb-3 rounded-xl bg-white/5 p-3">
+            <p className="truncate text-sm font-semibold text-white">{user?.full_name}</p>
+            <p className="truncate text-[11px] text-sky-300">{user ? ROLE_LABELS[user.role] : ''}</p>
+            {user?.nip && <p className="mt-0.5 font-mono text-[10px] text-slate-400">NIP: {user.nip}</p>}
+          </div>
+          <button
+            type="button"
+            onClick={logout}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:bg-rose-500/20 hover:text-rose-200"
+          >
+            <LogOut className="h-4 w-4" />
+            Keluar Aplikasi
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Bar */}
+        <header className="no-print sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/90 bg-white/90 px-4 py-3 backdrop-blur-md lg:px-6">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-sky-700">
+                {settings.org_name || 'AirNav Indonesia'}
+              </p>
+              <p className="text-xs text-slate-500">
+                {settings.branch_name || 'Divisi Teknik CNS-ATM'}
+                {settings.branch_code ? ` • ${settings.branch_code}` : ''}
+              </p>
+            </div>
+          </div>
+
+          {/* Quick QR / Asset Code Lookup */}
+          <form onSubmit={handleQuickLookup} className="relative flex items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={quickCode}
+                onChange={(e) => setQuickCode(e.target.value)}
+                placeholder="Scan QR / Cari Kode Alat / S/N..."
+                className="w-60 rounded-xl border border-slate-200 bg-slate-50 py-2 pr-3 pl-9 text-xs text-slate-800 transition focus:border-sky-500 focus:bg-white focus:outline-none sm:w-72"
+              />
+            </div>
+            <button
+              type="submit"
+              className="rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#134074]"
+            >
+              Buka Alat
+            </button>
+            {quickErr && (
+              <div className="absolute top-full right-0 mt-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
+                {quickErr}
+              </div>
+            )}
+          </form>
+        </header>
+
+        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">{children}</main>
+      </div>
+    </div>
+  );
+}

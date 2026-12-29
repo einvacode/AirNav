@@ -1,0 +1,315 @@
+import express from 'express';
+import { db } from '../db.js';
+import { requireAuth, requireRole } from '../auth.js';
+
+const router = express.Router();
+
+// GET /api/equipment
+router.get('/', requireAuth, (req, res) => {
+  const { search = '', category = '', status = '' } = req.query;
+  const conditions = [];
+  const params = [];
+
+  if (search) {
+    conditions.push('(e.code LIKE ? OR e.name LIKE ? OR e.serial_number LIKE ? OR e.brand LIKE ? OR e.model LIKE ? OR e.location LIKE ? OR e.asset_number LIKE ?)');
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q, q, q);
+  }
+  if (category && category !== 'ALL') {
+    conditions.push('e.category = ?');
+    params.push(category);
+  }
+  if (status && status !== 'ALL') {
+    conditions.push('e.status = ?');
+    params.push(status);
+  }
+
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db.prepare(`
+    SELECT
+      e.*,
+      (SELECT COUNT(*) FROM maintenance_logs m WHERE m.equipment_id = e.id) AS maintenance_count,
+      (SELECT COUNT(*) FROM part_replacements r WHERE r.equipment_id = e.id) AS replacement_count,
+      (SELECT MAX(start_date) FROM maintenance_logs m WHERE m.equipment_id = e.id) AS last_maintenance_date,
+      (SELECT MIN(next_due_date) FROM pm_schedules p WHERE p.equipment_id = e.id AND p.is_active = 1) AS next_pm_date
+    FROM equipment e
+    ${where}
+    ORDER BY e.category ASC, e.code ASC
+  `).all(...params);
+
+  res.json(rows);
+});
+
+// GET /api/equipment/lookup?code=... (for QR scan / quick search)
+router.get('/lookup', requireAuth, (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Parameter pencarian kosong.' });
+
+  // Support scanning full URL like http://.../equipment/5
+  const idMatch = q.match(/\/equipment\/(\d+)/);
+  if (idMatch) {
+    const eq = db.prepare('SELECT * FROM equipment WHERE id = ?').get(Number(idMatch[1]));
+    if (eq) return res.json(eq);
+  }
+
+  const eq = db
+    .prepare('SELECT * FROM equipment WHERE UPPER(code) = UPPER(?) OR UPPER(serial_number) = UPPER(?) OR UPPER(asset_number) = UPPER(?)')
+    .get(q, q, q);
+  if (!eq) return res.status(404).json({ error: `Alat dengan kode/SN "${q}" tidak ditemukan.` });
+  res.json(eq);
+});
+
+// GET /api/equipment/:id (Full equipment history card + unified timeline)
+router.get('/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const equipment = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  if (!equipment) {
+    return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  }
+
+  const maintenance = db.prepare(`
+    SELECT * FROM maintenance_logs
+    WHERE equipment_id = ?
+    ORDER BY start_date DESC, id DESC
+  `).all(id);
+
+  const replacements = db.prepare(`
+    SELECT r.*, sp.part_code AS spare_part_code
+    FROM part_replacements r
+    LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
+    WHERE r.equipment_id = ?
+    ORDER BY r.replacement_date DESC, r.id DESC
+  `).all(id);
+
+  const schedules = db.prepare(`
+    SELECT * FROM pm_schedules
+    WHERE equipment_id = ?
+    ORDER BY is_active DESC, next_due_date ASC
+  `).all(id).map((s) => ({
+    ...s,
+    checklist: safeParseJson(s.checklist, []),
+  }));
+
+  const attachments = db.prepare(`
+    SELECT a.*, u.full_name AS uploaded_by_name
+    FROM attachments a
+    LEFT JOIN users u ON u.id = a.uploaded_by
+    WHERE a.equipment_id = ?
+    ORDER BY a.uploaded_at DESC, a.id DESC
+  `).all(id);
+
+  // Build unified chronological lifecycle timeline
+  const timeline = [];
+  if (equipment.purchase_date) {
+    timeline.push({
+      id: `purchase-${equipment.id}`,
+      date: equipment.purchase_date,
+      kind: 'PURCHASE',
+      title: 'Pengadaan / Pembelian Peralatan',
+      subtitle: equipment.vendor ? `Vendor: ${equipment.vendor}` : 'Pengadaan Aset',
+      details: [
+        equipment.po_number ? `No. PO/Kontrak: ${equipment.po_number}` : null,
+        equipment.purchase_price ? `Nilai: Rp ${Number(equipment.purchase_price).toLocaleString('id-ID')}` : null,
+        equipment.warranty_until ? `Garansi s/d: ${equipment.warranty_until}` : null,
+      ].filter(Boolean).join(' • '),
+    });
+  }
+  if (equipment.install_date) {
+    timeline.push({
+      id: `install-${equipment.id}`,
+      date: equipment.install_date,
+      kind: 'INSTALL',
+      title: 'Pemasangan / Instalasi di Lokasi',
+      subtitle: equipment.location,
+      details: equipment.ba_install_number ? `No. Berita Acara: ${equipment.ba_install_number}` : 'Instalasi fisik & integrasi sistem',
+    });
+  }
+  if (equipment.commissioning_date) {
+    timeline.push({
+      id: `comm-${equipment.id}`,
+      date: equipment.commissioning_date,
+      kind: 'COMMISSIONING',
+      title: 'Commissioning & Mulai Operasi (Serviceable)',
+      subtitle: equipment.ba_install_number || 'Uji Fungsi / SAT',
+      details: 'Peralatan dinyatakan laik operasi dan masuk layanan navigasi penerbangan.',
+    });
+  }
+  for (const m of maintenance) {
+    timeline.push({
+      id: `maint-${m.id}`,
+      date: m.start_date,
+      kind: 'MAINTENANCE',
+      subkind: m.type,
+      title: m.title,
+      subtitle: `${m.work_order_no ? m.work_order_no + ' • ' : ''}Teknisi: ${m.technician_name}`,
+      details: m.actions_taken,
+      meta: {
+        condition_before: m.condition_before,
+        condition_after: m.condition_after,
+        downtime_minutes: m.downtime_minutes,
+        measurements: m.measurements,
+      },
+      ref_id: m.id,
+    });
+  }
+  for (const r of replacements) {
+    timeline.push({
+      id: `part-${r.id}`,
+      date: r.replacement_date,
+      kind: 'PART_REPLACEMENT',
+      subkind: r.reason,
+      title: `Pergantian Part: ${r.part_name} (${r.quantity} ${r.unit})`,
+      subtitle: `P/N: ${r.part_number || '-'} • Teknisi: ${r.technician_name}`,
+      details: [
+        r.old_serial_number ? `S/N Lama: ${r.old_serial_number}` : null,
+        r.new_serial_number ? `S/N Baru: ${r.new_serial_number}` : null,
+        r.notes || null,
+      ].filter(Boolean).join(' • '),
+      ref_id: r.id,
+    });
+  }
+
+  timeline.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+
+  const totalCost =
+    maintenance.reduce((acc, m) => acc + (Number(m.cost) || 0), 0) +
+    replacements.reduce((acc, r) => acc + (Number(r.unit_cost) || 0) * (Number(r.quantity) || 1), 0);
+
+  const totalDowntimeMinutes = maintenance.reduce((acc, m) => acc + (Number(m.downtime_minutes) || 0), 0);
+
+  res.json({
+    equipment,
+    maintenance,
+    replacements,
+    schedules,
+    attachments,
+    timeline,
+    summary: {
+      maintenance_count: maintenance.length,
+      replacement_count: replacements.length,
+      attachment_count: attachments.length,
+      total_downtime_minutes: totalDowntimeMinutes,
+      total_maintenance_cost: totalCost,
+    },
+  });
+});
+
+// POST /api/equipment
+router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+  const b = req.body || {};
+  if (!b.code || !b.name || !b.category || !b.location) {
+    return res.status(400).json({ error: 'Kode alat, nama alat, kategori, dan lokasi wajib diisi.' });
+  }
+  try {
+    const info = db.prepare(`
+      INSERT INTO equipment (
+        code, name, category, sub_category, brand, model, serial_number, asset_number,
+        location, unit_branch, status, purchase_date, purchase_price, vendor, po_number,
+        warranty_until, install_date, commissioning_date, ba_install_number, expected_life_years,
+        frequency, power_rating, specs_notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      String(b.code).trim().toUpperCase(),
+      String(b.name).trim(),
+      b.category,
+      b.sub_category || '',
+      b.brand || '',
+      b.model || '',
+      b.serial_number || '',
+      b.asset_number || '',
+      String(b.location).trim(),
+      b.unit_branch || 'Cabang Utama',
+      b.status || 'NORMAL',
+      b.purchase_date || null,
+      Number(b.purchase_price) || 0,
+      b.vendor || '',
+      b.po_number || '',
+      b.warranty_until || null,
+      b.install_date || null,
+      b.commissioning_date || null,
+      b.ba_install_number || '',
+      Number(b.expected_life_years) || 10,
+      b.frequency || '',
+      b.power_rating || '',
+      b.specs_notes || '',
+      req.user.id
+    );
+    const created = db.prepare('SELECT * FROM equipment WHERE id = ?').get(info.lastInsertRowid);
+    res.status(201).json(created);
+  } catch (err) {
+    if (String(err.message).includes('UNIQUE')) {
+      return res.status(409).json({ error: `Kode alat "${b.code}" sudah terdaftar.` });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/equipment/:id
+router.put('/:id', requireAuth, requireRole('admin', 'technician'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+
+  const b = req.body || {};
+  try {
+    db.prepare(`
+      UPDATE equipment SET
+        code = ?, name = ?, category = ?, sub_category = ?, brand = ?, model = ?,
+        serial_number = ?, asset_number = ?, location = ?, unit_branch = ?, status = ?,
+        purchase_date = ?, purchase_price = ?, vendor = ?, po_number = ?, warranty_until = ?,
+        install_date = ?, commissioning_date = ?, ba_install_number = ?, expected_life_years = ?,
+        frequency = ?, power_rating = ?, specs_notes = ?, updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `).run(
+      b.code ? String(b.code).trim().toUpperCase() : existing.code,
+      b.name !== undefined ? String(b.name).trim() : existing.name,
+      b.category ?? existing.category,
+      b.sub_category ?? existing.sub_category,
+      b.brand ?? existing.brand,
+      b.model ?? existing.model,
+      b.serial_number ?? existing.serial_number,
+      b.asset_number ?? existing.asset_number,
+      b.location !== undefined ? String(b.location).trim() : existing.location,
+      b.unit_branch ?? existing.unit_branch,
+      b.status ?? existing.status,
+      b.purchase_date !== undefined ? (b.purchase_date || null) : existing.purchase_date,
+      b.purchase_price !== undefined ? Number(b.purchase_price) || 0 : existing.purchase_price,
+      b.vendor ?? existing.vendor,
+      b.po_number ?? existing.po_number,
+      b.warranty_until !== undefined ? (b.warranty_until || null) : existing.warranty_until,
+      b.install_date !== undefined ? (b.install_date || null) : existing.install_date,
+      b.commissioning_date !== undefined ? (b.commissioning_date || null) : existing.commissioning_date,
+      b.ba_install_number ?? existing.ba_install_number,
+      b.expected_life_years !== undefined ? Number(b.expected_life_years) || 10 : existing.expected_life_years,
+      b.frequency ?? existing.frequency,
+      b.power_rating ?? existing.power_rating,
+      b.specs_notes ?? existing.specs_notes,
+      id
+    );
+    const updated = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+    res.json(updated);
+  } catch (err) {
+    if (String(err.message).includes('UNIQUE')) {
+      return res.status(409).json({ error: `Kode alat "${b.code}" sudah terdaftar.` });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/equipment/:id (Admin only)
+router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const info = db.prepare('DELETE FROM equipment WHERE id = ?').run(id);
+  if (info.changes === 0) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  res.json({ message: 'Peralatan berhasil dihapus.' });
+});
+
+function safeParseJson(str, fallback) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+export default router;
