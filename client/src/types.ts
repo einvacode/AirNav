@@ -99,10 +99,15 @@ export interface SparePart {
   min_stock: number;
   unit: string;
   unit_price: number;
+  expected_life_days?: number;
+  reminder_before_days?: number;
+  durability_notes?: string;
   notes: string;
   updated_at: string;
   usage_count?: number;
 }
+
+export type DurabilityStatus = 'EXPIRED' | 'REMINDER' | 'HEALTHY' | 'UNTRACKED' | 'REPLACED';
 
 export interface PartReplacement {
   id: number;
@@ -111,6 +116,7 @@ export interface PartReplacement {
   spare_part_id: number | null;
   replacement_date: string;
   part_name: string;
+  part_brand?: string;
   part_number: string;
   quantity: number;
   unit: string;
@@ -119,12 +125,22 @@ export interface PartReplacement {
   reason: PartReason;
   old_part_disposition: PartDisposition;
   unit_cost: number;
+  expected_life_days?: number;
+  reminder_before_days?: number;
+  durability_notes?: string;
+  next_service_due?: string | null;
+  is_active_installed?: number;
+  days_used?: number | null;
+  days_remaining?: number | null;
+  usage_pct?: number | null;
+  durability_status?: DurabilityStatus;
   technician_name: string;
   notes: string;
   created_at: string;
   equipment_code?: string;
   equipment_name?: string;
   equipment_category?: EquipmentCategory;
+  equipment_location?: string;
   spare_part_code?: string;
   maintenance_wo?: string;
 }

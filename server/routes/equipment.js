@@ -1,6 +1,7 @@
 import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
+import { enrichDurability } from '../durability.js';
 
 const router = express.Router();
 
@@ -79,16 +80,26 @@ router.get('/:id', requireAuth, (req, res) => {
     LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
     WHERE r.equipment_id = ?
     ORDER BY r.replacement_date DESC, r.id DESC
-  `).all(id);
+  `).all(id).map(enrichDurability);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const in7Days = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
 
   const schedules = db.prepare(`
     SELECT * FROM pm_schedules
     WHERE equipment_id = ?
     ORDER BY is_active DESC, next_due_date ASC
-  `).all(id).map((s) => ({
-    ...s,
-    checklist: safeParseJson(s.checklist, []),
-  }));
+  `).all(id).map((s) => {
+    let due_status = 'ON_TRACK';
+    if (!s.is_active) due_status = 'INACTIVE';
+    else if (s.next_due_date < today) due_status = 'OVERDUE';
+    else if (s.next_due_date <= in7Days) due_status = 'DUE_SOON';
+    return {
+      ...s,
+      checklist: safeParseJson(s.checklist, []),
+      due_status,
+    };
+  });
 
   const attachments = db.prepare(`
     SELECT a.*, u.full_name AS uploaded_by_name

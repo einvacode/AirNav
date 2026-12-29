@@ -13,6 +13,7 @@ import partsRoutes from './routes/parts.js';
 import schedulesRoutes from './routes/schedules.js';
 import attachmentsRoutes from './routes/attachments.js';
 import reportsRoutes from './routes/reports.js';
+import backupRoutes from './routes/backup.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +44,7 @@ app.use('/api/parts', partsRoutes);
 app.use('/api/schedules', schedulesRoutes);
 app.use('/api/attachments', attachmentsRoutes);
 app.use('/api/reports', reportsRoutes);
+app.use('/api/backup', backupRoutes);
 
 // Serve built frontend in production / LAN mode
 if (fs.existsSync(CLIENT_DIST)) {

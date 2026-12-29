@@ -42,6 +42,28 @@ router.get('/me', requireAuth, (req, res) => {
   res.json({ user, settings });
 });
 
+// PUT /api/auth/profile (Self edit full_name, nip, unit)
+router.put('/profile', requireAuth, (req, res) => {
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+  const { full_name, nip, unit } = req.body || {};
+  if (full_name !== undefined && !String(full_name).trim()) {
+    return res.status(400).json({ error: 'Nama lengkap tidak boleh kosong.' });
+  }
+  db.prepare(`
+    UPDATE users SET full_name = ?, nip = ?, unit = ? WHERE id = ?
+  `).run(
+    full_name !== undefined ? String(full_name).trim() : existing.full_name,
+    nip !== undefined ? String(nip).trim() : existing.nip,
+    unit !== undefined ? String(unit).trim() : existing.unit,
+    req.user.id
+  );
+  const updated = db
+    .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+    .get(req.user.id);
+  res.json(updated);
+});
+
 // POST /api/auth/change-password
 router.post('/change-password', requireAuth, (req, res) => {
   const { current_password, new_password } = req.body || {};
@@ -95,33 +117,59 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
 
-  const { full_name, nip, role, unit, is_active, password } = req.body || {};
+  const { username, full_name, nip, role, unit, is_active, password } = req.body || {};
   if (id === req.user.id && is_active === 0) {
     return res.status(400).json({ error: 'Tidak dapat menonaktifkan akun sendiri.' });
   }
-  db.prepare(`
-    UPDATE users SET
-      full_name = ?,
-      nip = ?,
-      role = ?,
-      unit = ?,
-      is_active = ?
-    WHERE id = ?
-  `).run(
-    full_name ?? existing.full_name,
-    nip ?? existing.nip,
-    role ?? existing.role,
-    unit ?? existing.unit,
-    typeof is_active === 'number' ? is_active : existing.is_active,
-    id
-  );
-  if (password && password.length >= 6) {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), id);
+  if (id === req.user.id && role && role !== 'admin') {
+    return res.status(400).json({ error: 'Tidak dapat menurunkan hak akses admin akun sendiri.' });
   }
-  const updated = db
-    .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
-    .get(id);
-  res.json(updated);
+  if (role && !['admin', 'technician', 'viewer'].includes(role)) {
+    return res.status(400).json({ error: 'Role tidak valid.' });
+  }
+  if (full_name !== undefined && !String(full_name).trim()) {
+    return res.status(400).json({ error: 'Nama lengkap wajib diisi.' });
+  }
+  const nextUsername = username !== undefined ? String(username).trim().toLowerCase() : existing.username;
+  if (!nextUsername) {
+    return res.status(400).json({ error: 'Username wajib diisi.' });
+  }
+  if (password && password.length < 6) {
+    return res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
+  }
+
+  try {
+    db.prepare(`
+      UPDATE users SET
+        username = ?,
+        full_name = ?,
+        nip = ?,
+        role = ?,
+        unit = ?,
+        is_active = ?
+      WHERE id = ?
+    `).run(
+      nextUsername,
+      full_name !== undefined ? String(full_name).trim() : existing.full_name,
+      nip !== undefined ? String(nip).trim() : existing.nip,
+      role ?? existing.role,
+      unit !== undefined ? String(unit).trim() : existing.unit,
+      typeof is_active === 'number' ? is_active : existing.is_active,
+      id
+    );
+    if (password && password.length >= 6) {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), id);
+    }
+    const updated = db
+      .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+      .get(id);
+    res.json(updated);
+  } catch (err) {
+    if (String(err.message).includes('UNIQUE')) {
+      return res.status(409).json({ error: `Username "${nextUsername}" sudah digunakan akun lain.` });
+    }
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // PUT /api/auth/settings (Admin only)

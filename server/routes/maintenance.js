@@ -1,6 +1,7 @@
 import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
+import { calcNextServiceDue } from '../durability.js';
 
 const router = express.Router();
 
@@ -130,10 +131,11 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
     if (Array.isArray(b.part_replacements) && b.part_replacements.length > 0) {
       const repStmt = db.prepare(`
         INSERT INTO part_replacements (
-          equipment_id, maintenance_id, spare_part_id, replacement_date, part_name, part_number,
+          equipment_id, maintenance_id, spare_part_id, replacement_date, part_name, part_brand, part_number,
           quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
-          unit_cost, technician_name, notes, created_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unit_cost, expected_life_days, reminder_before_days, durability_notes, next_service_due,
+          is_active_installed, technician_name, notes, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
       `);
       const moveStmt = db.prepare(`
         INSERT INTO stock_movements (spare_part_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
@@ -143,9 +145,13 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
       for (const pr of b.part_replacements) {
         if (!pr.part_name && !pr.spare_part_id) continue;
         let partName = pr.part_name || '';
+        let partBrand = pr.part_brand || '';
         let partNumber = pr.part_number || '';
         let unit = pr.unit || 'Unit';
         let unitCost = Number(pr.unit_cost) || 0;
+        let expectedLifeDays = pr.expected_life_days !== undefined && pr.expected_life_days !== '' ? Math.max(0, Number(pr.expected_life_days) || 0) : null;
+        let reminderBeforeDays = pr.reminder_before_days !== undefined && pr.reminder_before_days !== '' ? Math.max(1, Number(pr.reminder_before_days) || 30) : null;
+        let durabilityNotes = pr.durability_notes || '';
         const qty = Math.max(1, Number(pr.quantity) || 1);
         const sparePartId = pr.spare_part_id ? Number(pr.spare_part_id) : null;
 
@@ -153,21 +159,31 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
           const sp = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(sparePartId);
           if (sp) {
             if (!partName) partName = sp.name;
+            if (!partBrand) partBrand = sp.brand || '';
             if (!partNumber) partNumber = sp.part_number;
             if (!pr.unit) unit = sp.unit;
             if (!pr.unit_cost) unitCost = sp.unit_price;
+            if (expectedLifeDays === null) expectedLifeDays = sp.expected_life_days || 0;
+            if (reminderBeforeDays === null) reminderBeforeDays = sp.reminder_before_days || 30;
+            if (!durabilityNotes) durabilityNotes = sp.durability_notes || '';
             const newQty = Math.max(0, sp.stock_qty - qty);
             db.prepare("UPDATE spare_parts SET stock_qty = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
               .run(newQty, sparePartId);
           }
         }
 
+        const repDate = String(b.start_date).slice(0, 10);
+        expectedLifeDays = expectedLifeDays ?? 0;
+        reminderBeforeDays = reminderBeforeDays ?? 30;
+        const nextDue = calcNextServiceDue(repDate, expectedLifeDays);
+
         const repInfo = repStmt.run(
           Number(b.equipment_id),
           maintId,
           sparePartId,
-          String(b.start_date).slice(0, 10),
+          repDate,
           partName,
+          partBrand,
           partNumber,
           qty,
           unit,
@@ -176,6 +192,10 @@ router.post('/', requireAuth, requireRole('admin', 'technician'), (req, res) => 
           pr.reason || 'RUSAK',
           pr.old_part_disposition || 'DISIMPAN',
           unitCost,
+          expectedLifeDays,
+          reminderBeforeDays,
+          durabilityNotes,
+          nextDue,
           technicianName,
           pr.notes || '',
           req.user.id

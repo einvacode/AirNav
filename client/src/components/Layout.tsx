@@ -8,6 +8,7 @@ import {
   CalendarClock,
   QrCode,
   FileBarChart2,
+  CloudUpload,
   Users,
   LogOut,
   Search,
@@ -28,6 +29,7 @@ const NAV_ITEMS = [
   { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
   { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
   { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
+  { to: '/backup', label: 'Backup & Sync GitHub', icon: CloudUpload },
   { to: '/settings', label: 'Pengguna & Cabang', icon: Users },
 ];
 

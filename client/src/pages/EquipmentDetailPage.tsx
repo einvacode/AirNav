@@ -2,16 +2,19 @@ import React, { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   ArrowLeft,
   Calendar,
+  CalendarClock,
   CheckCircle2,
   Cpu,
   Download,
   Edit2,
   FileSpreadsheet,
   FileText,
-  Image as ImageIcon,
+  Gauge,
   Paperclip,
+  Play,
   Plus,
   Printer,
   QrCode,
@@ -27,8 +30,11 @@ import { useAuth } from '../context/AuthContext';
 import type {
   DocType,
   EquipmentDetailResponse,
+  FrequencyType,
   PartDisposition,
   PartReason,
+  PartReplacement,
+  PmSchedule,
   SparePart,
 } from '../types';
 import { CategoryBadge, MaintTypeBadge, StatusBadge } from '../components/Badges';
@@ -36,10 +42,12 @@ import {
   calcAgeString,
   DISPOSITION_LABELS,
   DOC_TYPE_LABELS,
+  DURABILITY_PRESETS,
   formatBytes,
   formatCurrency,
   formatDate,
   formatDateTime,
+  formatLifeDays,
   FREQ_LABELS,
   REASON_LABELS,
 } from '../lib/constants';
@@ -62,9 +70,33 @@ export function EquipmentDetailPage() {
   // Quick add modals
   const [maintModal, setMaintModal] = useState(false);
   const [partModal, setPartModal] = useState(false);
+  const [pmModal, setPmModal] = useState(false);
+  const [execPm, setExecPm] = useState<PmSchedule | null>(null);
   const [uploadModal, setUploadModal] = useState(false);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [spareParts, setSpareParts] = useState<SparePart[]>([]);
+
+  // Quick PM Schedule create form
+  const [pmForm, setPmForm] = useState({
+    title: '',
+    frequency_type: 'MONTHLY' as FrequencyType,
+    interval_days: '30',
+    next_due_date: new Date().toISOString().slice(0, 10),
+    assigned_to: '',
+    checklistText: '',
+    notes: '',
+  });
+
+  // Quick PM Execute form
+  const [execPmForm, setExecPmForm] = useState({
+    done_date: new Date().toISOString().slice(0, 10),
+    actions_taken: '',
+    measurements: '',
+    condition_after: 'NORMAL',
+    technician_name: '',
+    supervisor_name: '',
+    downtime_minutes: '0',
+  });
 
   // Quick Maintenance form state
   const [mForm, setMForm] = useState({
@@ -88,8 +120,10 @@ export function EquipmentDetailPage() {
   // Quick Part Replacement form state
   const [pForm, setPForm] = useState({
     spare_part_id: '',
+    supersedes_replacement_id: '',
     replacement_date: new Date().toISOString().slice(0, 10),
     part_name: '',
+    part_brand: '',
     part_number: '',
     quantity: '1',
     unit: 'Unit',
@@ -98,6 +132,9 @@ export function EquipmentDetailPage() {
     reason: 'RUSAK' as PartReason,
     old_part_disposition: 'DISIMPAN' as PartDisposition,
     unit_cost: '0',
+    expected_life_days: '365',
+    reminder_before_days: '30',
+    durability_notes: '',
     technician_name: '',
     notes: '',
     deduct_stock: true,
@@ -135,6 +172,8 @@ export function EquipmentDetailPage() {
     if (user?.full_name) {
       setMForm((f) => ({ ...f, technician_name: f.technician_name || user.full_name }));
       setPForm((f) => ({ ...f, technician_name: f.technician_name || user.full_name }));
+      setPmForm((f) => ({ ...f, assigned_to: f.assigned_to || user.full_name }));
+      setExecPmForm((f) => ({ ...f, technician_name: f.technician_name || user.full_name }));
     }
   }, [user]);
 
@@ -158,6 +197,31 @@ export function EquipmentDetailPage() {
     }
   };
 
+  const openPreventiveReplace = (oldPart: PartReplacement) => {
+    setPForm({
+      spare_part_id: oldPart.spare_part_id ? String(oldPart.spare_part_id) : '',
+      supersedes_replacement_id: String(oldPart.id),
+      replacement_date: new Date().toISOString().slice(0, 10),
+      part_name: oldPart.part_name,
+      part_brand: oldPart.part_brand || '',
+      part_number: oldPart.part_number || '',
+      quantity: String(oldPart.quantity || 1),
+      unit: oldPart.unit || 'Unit',
+      old_serial_number: oldPart.new_serial_number || '',
+      new_serial_number: '',
+      reason: 'PREVENTIVE',
+      old_part_disposition: 'DISIMPAN',
+      unit_cost: String(oldPart.unit_cost || 0),
+      expected_life_days: String(oldPart.expected_life_days || 365),
+      reminder_before_days: String(oldPart.reminder_before_days || 30),
+      durability_notes: oldPart.durability_notes || '',
+      technician_name: user?.full_name || '',
+      notes: 'Penggantian preventif sesuai reminder usia pakai part sebelum rusak.',
+      deduct_stock: Boolean(oldPart.spare_part_id),
+    });
+    setPartModal(true);
+  };
+
   const handleCreatePart = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!detail) return;
@@ -167,21 +231,79 @@ export function EquipmentDetailPage() {
         ...pForm,
         equipment_id: detail.equipment.id,
         spare_part_id: pForm.spare_part_id ? Number(pForm.spare_part_id) : null,
+        supersedes_replacement_id: pForm.supersedes_replacement_id ? Number(pForm.supersedes_replacement_id) : null,
         quantity: Number(pForm.quantity) || 1,
         unit_cost: Number(pForm.unit_cost) || 0,
+        expected_life_days: Number(pForm.expected_life_days) || 0,
+        reminder_before_days: Number(pForm.reminder_before_days) || 30,
       });
       setPartModal(false);
       setPForm((f) => ({
         ...f,
         spare_part_id: '',
+        supersedes_replacement_id: '',
         part_name: '',
+        part_brand: '',
         part_number: '',
         old_serial_number: '',
         new_serial_number: '',
+        durability_notes: '',
         notes: '',
       }));
       await load();
       api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCreatePm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setSubmitting(true);
+    try {
+      await api.post('/schedules', {
+        equipment_id: detail.equipment.id,
+        title: pmForm.title,
+        frequency_type: pmForm.frequency_type,
+        interval_days: Number(pmForm.interval_days) || 30,
+        next_due_date: pmForm.next_due_date,
+        assigned_to: pmForm.assigned_to,
+        checklist: pmForm.checklistText.split('\n').map((s) => s.trim()).filter(Boolean),
+        notes: pmForm.notes,
+      });
+      setPmModal(false);
+      setPmForm((f) => ({ ...f, title: '', checklistText: '', notes: '' }));
+      await load();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openExecPm = (s: PmSchedule) => {
+    setExecPm(s);
+    setExecPmForm({
+      done_date: new Date().toISOString().slice(0, 10),
+      actions_taken: s.checklist.length > 0 ? `Checklist dilaksanakan:\n- ${s.checklist.join('\n- ')}` : 'Pemeliharaan berkala dilaksanakan sesuai SOP.',
+      measurements: '',
+      condition_after: 'NORMAL',
+      technician_name: user?.full_name || s.assigned_to || '',
+      supervisor_name: '',
+      downtime_minutes: '0',
+    });
+  };
+
+  const handleCompletePm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!execPm) return;
+    setSubmitting(true);
+    try {
+      await api.post(`/schedules/${execPm.id}/complete`, {
+        ...execPmForm,
+        downtime_minutes: Number(execPmForm.downtime_minutes) || 0,
+      });
+      setExecPm(null);
+      await load();
     } finally {
       setSubmitting(false);
     }
@@ -355,6 +477,74 @@ export function EquipmentDetailPage() {
           </div>
         </div>
       </div>
+
+      {/* Proactive Part Durability & PM Alert Banner */}
+      {(() => {
+        const partAlerts = replacements.filter(
+          (r) => r.is_active_installed && (r.durability_status === 'EXPIRED' || r.durability_status === 'REMINDER')
+        );
+        const pmAlerts = schedules.filter((s) => s.due_status === 'OVERDUE' || s.due_status === 'DUE_SOON');
+        if (partAlerts.length === 0 && pmAlerts.length === 0) return null;
+        return (
+          <div className="no-print space-y-2">
+            {partAlerts.map((pa) => (
+              <div
+                key={pa.id}
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+                  pa.durability_status === 'EXPIRED'
+                    ? 'border-rose-300 bg-rose-50 text-rose-900'
+                    : 'border-amber-300 bg-amber-50 text-amber-900'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <Gauge className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      Reminder Usia Pakai Part: {pa.part_name}
+                      {pa.part_brand ? ` (Merek ${pa.part_brand})` : ''} —{' '}
+                      {pa.durability_status === 'EXPIRED'
+                        ? `Lewat ${Math.abs(pa.days_remaining || 0)} hari dari batas ${formatLifeDays(pa.expected_life_days)}`
+                        : `Tersisa ${pa.days_remaining} hari sebelum mencapai ${formatLifeDays(pa.expected_life_days)}`}
+                    </p>
+                    {pa.durability_notes && <p className="mt-0.5 opacity-90">{pa.durability_notes}</p>}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('parts')}
+                  className="shrink-0 rounded-lg bg-white px-3 py-1.5 text-[11px] font-bold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-50"
+                >
+                  Lihat Detail Part →
+                </button>
+              </div>
+            ))}
+            {pmAlerts.map((pm) => (
+              <div
+                key={pm.id}
+                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+                  pm.due_status === 'OVERDUE'
+                    ? 'border-rose-300 bg-rose-50 text-rose-900'
+                    : 'border-amber-300 bg-amber-50 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <p className="font-bold">
+                    Jadwal PM {pm.due_status === 'OVERDUE' ? 'Terlambat' : 'Segera Jatuh Tempo'}: {pm.title} ({formatDate(pm.next_due_date)})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('schedules')}
+                  className="shrink-0 rounded-lg bg-white px-3 py-1.5 text-[11px] font-bold text-slate-800 ring-1 ring-slate-300 hover:bg-slate-50"
+                >
+                  Buka Jadwal PM →
+                </button>
+              </div>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* Tabs Navigation */}
       <div className="no-print flex flex-wrap gap-1.5 rounded-2xl border border-slate-200/80 bg-white p-2 shadow-xs">
@@ -576,118 +766,304 @@ export function EquipmentDetailPage() {
         </div>
       )}
 
-      {/* TAB 4: PART REPLACEMENTS */}
+      {/* TAB 4: PART REPLACEMENTS & DURABILITY */}
       {tab === 'parts' && (
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-base font-bold text-slate-900">Riwayat Pergantian Part &amp; Modul ({replacements.length})</h3>
-            {canEdit && (
-              <button
-                type="button"
-                onClick={() => setPartModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
-              >
-                <Plus className="h-4 w-4" /> Catat Ganti Part
-              </button>
-            )}
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
-                  <th className="px-3 py-2.5">Tanggal</th>
-                  <th className="px-3 py-2.5">Nama Part &amp; P/N</th>
-                  <th className="px-3 py-2.5">Qty</th>
-                  <th className="px-3 py-2.5">Traceability S/N (Lama → Baru)</th>
-                  <th className="px-3 py-2.5">Alasan &amp; Disposisi</th>
-                  <th className="px-3 py-2.5">Teknisi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {replacements.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-3 py-8 text-center text-slate-500">
-                      Belum ada riwayat pergantian part pada alat ini.
-                    </td>
+        <div className="space-y-5">
+          {/* Active Tracked Parts Durability Cards */}
+          {replacements.some((r) => r.is_active_installed && (r.expected_life_days || 0) > 0) && (
+            <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Gauge className="h-5 w-5 text-amber-600" />
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      Pemantauan Usia Pakai &amp; Durability Part Terpasang
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Pengingat otomatis sebelum mencapai rata-rata usia pakai agar bisa dirawat/diganti preventif sebelum rusak.
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {replacements
+                  .filter((r) => r.is_active_installed && (r.expected_life_days || 0) > 0)
+                  .map((r) => {
+                    const isExpired = r.durability_status === 'EXPIRED';
+                    const isReminder = r.durability_status === 'REMINDER';
+                    return (
+                      <div
+                        key={r.id}
+                        className={`rounded-xl border p-4 ${
+                          isExpired
+                            ? 'border-rose-300 bg-rose-50/40'
+                            : isReminder
+                            ? 'border-amber-300 bg-amber-50/40'
+                            : 'border-slate-200 bg-slate-50/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <h4 className="text-sm font-bold text-slate-900">{r.part_name}</h4>
+                              {r.part_brand && (
+                                <span className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-sky-800 ring-1 ring-slate-200">
+                                  Merek: {r.part_brand}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 font-mono text-[11px] text-slate-500">
+                              Pasang: {formatDate(r.replacement_date)} • Rata-rata usia: {formatLifeDays(r.expected_life_days)}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold ${
+                              isExpired
+                                ? 'bg-rose-100 text-rose-700'
+                                : isReminder
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {isExpired
+                              ? `Lewat ${Math.abs(r.days_remaining || 0)} hari`
+                              : `Sisa ${r.days_remaining} hari`}
+                          </span>
+                        </div>
+
+                        <div className="mt-3">
+                          <div className="mb-1 flex justify-between text-[11px] text-slate-600">
+                            <span>Terpakai {r.days_used} / {r.expected_life_days} hari ({r.usage_pct}%)</span>
+                            <span>Target rawat: {formatDate(r.next_service_due)}</span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${
+                                isExpired ? 'bg-rose-500' : isReminder ? 'bg-amber-500' : 'bg-emerald-500'
+                              }`}
+                              style={{ width: `${Math.min(100, r.usage_pct || 0)}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        {r.durability_notes && (
+                          <p className="mt-2.5 rounded-lg bg-white/90 px-3 py-2 text-xs text-slate-700 ring-1 ring-slate-200/80">
+                            <strong className="text-slate-900">Catatan Durability:</strong> {r.durability_notes}
+                          </p>
+                        )}
+
+                        {canEdit && (
+                          <div className="mt-3 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => openPreventiveReplace(r)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700"
+                            >
+                              <Cpu className="h-3.5 w-3.5" /> Ganti / Rawat Preventif
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+
+          {/* Replacement History Table */}
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Riwayat Pergantian Part &amp; Modul ({replacements.length})</h3>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPForm((f) => ({ ...f, supersedes_replacement_id: '' }));
+                    setPartModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                >
+                  <Plus className="h-4 w-4" /> Catat Ganti Part
+                </button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
+                    <th className="px-3 py-2.5">Tanggal</th>
+                    <th className="px-3 py-2.5">Nama Part, Merek &amp; P/N</th>
+                    <th className="px-3 py-2.5">Qty</th>
+                    <th className="px-3 py-2.5">Traceability S/N (Lama → Baru)</th>
+                    <th className="px-3 py-2.5">Usia Pakai / Reminder</th>
+                    <th className="px-3 py-2.5">Alasan &amp; Teknisi</th>
                   </tr>
-                ) : (
-                  replacements.map((r) => (
-                    <tr key={r.id}>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono">{formatDate(r.replacement_date)}</td>
-                      <td className="px-3 py-3">
-                        <p className="font-bold text-slate-800">{r.part_name}</p>
-                        <p className="font-mono text-[11px] text-slate-500">P/N: {r.part_number || '—'}</p>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 font-mono font-bold">
-                        {r.quantity} {r.unit}
-                      </td>
-                      <td className="px-3 py-3 font-mono text-[11px]">
-                        <p className="text-slate-500">Lama: {r.old_serial_number || '—'}</p>
-                        <p className="font-semibold text-emerald-700">Baru: {r.new_serial_number || '—'}</p>
-                      </td>
-                      <td className="px-3 py-3">
-                        <span className="inline-block rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                          {REASON_LABELS[r.reason] || r.reason}
-                        </span>
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          Part lama: {DISPOSITION_LABELS[r.old_part_disposition] || r.old_part_disposition}
-                        </p>
-                      </td>
-                      <td className="px-3 py-3">
-                        <p className="font-medium text-slate-700">{r.technician_name}</p>
-                        {r.notes && <p className="text-[11px] text-slate-500">{r.notes}</p>}
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {replacements.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-3 py-8 text-center text-slate-500">
+                        Belum ada riwayat pergantian part pada alat ini.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    replacements.map((r) => (
+                      <tr key={r.id}>
+                        <td className="whitespace-nowrap px-3 py-3 font-mono">{formatDate(r.replacement_date)}</td>
+                        <td className="px-3 py-3">
+                          <p className="font-bold text-slate-800">{r.part_name}</p>
+                          <p className="text-[11px] text-sky-700">{r.part_brand ? `Merek: ${r.part_brand}` : ''}</p>
+                          <p className="font-mono text-[11px] text-slate-500">P/N: {r.part_number || '—'}</p>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 font-mono font-bold">
+                          {r.quantity} {r.unit}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px]">
+                          <p className="text-slate-500">Lama: {r.old_serial_number || '—'}</p>
+                          <p className="font-semibold text-emerald-700">Baru: {r.new_serial_number || '—'}</p>
+                        </td>
+                        <td className="px-3 py-3 text-[11px]">
+                          {(r.expected_life_days || 0) > 0 ? (
+                            <>
+                              <p className="font-semibold text-slate-800">{formatLifeDays(r.expected_life_days)}</p>
+                              {r.is_active_installed ? (
+                                <p className={`font-mono text-[10px] font-bold ${
+                                  r.durability_status === 'EXPIRED'
+                                    ? 'text-rose-600'
+                                    : r.durability_status === 'REMINDER'
+                                    ? 'text-amber-700'
+                                    : 'text-emerald-700'
+                                }`}>
+                                  Target: {formatDate(r.next_service_due)} ({r.days_remaining} hari)
+                                </p>
+                              ) : (
+                                <span className="text-[10px] text-slate-400">Sudah diganti</span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3">
+                          <span className="inline-block rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                            {REASON_LABELS[r.reason] || r.reason}
+                          </span>
+                          <p className="mt-1 font-medium text-slate-700">{r.technician_name}</p>
+                          <p className="text-[10px] text-slate-500">
+                            Part lama: {DISPOSITION_LABELS[r.old_part_disposition] || r.old_part_disposition}
+                          </p>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
 
-      {/* TAB 5: PM SCHEDULES */}
+      {/* TAB 5: PM SCHEDULES (PER-EQUIPMENT FULL MANAGEMENT) */}
       {tab === 'schedules' && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="text-base font-bold text-slate-900">Jadwal Pemeliharaan Berkala ({schedules.length})</h3>
-            <Link
-              to="/schedules"
-              className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Kelola Semua Jadwal PM →
-            </Link>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                Jadwal Preventive Maintenance — {eq.code} ({schedules.length})
+              </h3>
+              <p className="text-xs text-slate-500">
+                Atur jadwal pemeliharaan berkala khusus alat ini dan catat pelaksanaannya langsung dari sini.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPmForm((f) => ({
+                      ...f,
+                      title: f.title || `Pemeliharaan Bulanan ${eq.name}`,
+                    }));
+                    setPmModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
+                >
+                  <Plus className="h-4 w-4" /> Tambah Jadwal PM
+                </button>
+              )}
+              <Link
+                to="/schedules"
+                className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Semua Jadwal PM →
+              </Link>
+            </div>
           </div>
           {schedules.length === 0 ? (
-            <p className="py-8 text-center text-xs text-slate-500">Belum ada jadwal PM untuk alat ini.</p>
+            <div className="rounded-xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
+              Belum ada jadwal Preventive Maintenance untuk alat ini. Klik <strong>+ Tambah Jadwal PM</strong> untuk membuatnya.
+            </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              {schedules.map((s) => (
-                <div key={s.id} className="rounded-xl border border-slate-200 p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-700">
-                        {FREQ_LABELS[s.frequency_type] || s.frequency_type}
+              {schedules.map((s) => {
+                const isOverdue = s.due_status === 'OVERDUE';
+                const isSoon = s.due_status === 'DUE_SOON';
+                return (
+                  <div
+                    key={s.id}
+                    className={`rounded-xl border p-4 ${
+                      isOverdue
+                        ? 'border-rose-300 bg-rose-50/30'
+                        : isSoon
+                        ? 'border-amber-300 bg-amber-50/30'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-700">
+                          {FREQ_LABELS[s.frequency_type] || s.frequency_type}
+                        </span>
+                        <h4 className="mt-1 text-sm font-bold text-slate-900">{s.title}</h4>
+                      </div>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold ${
+                          isOverdue
+                            ? 'bg-rose-100 text-rose-700'
+                            : isSoon
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-emerald-50 text-emerald-700'
+                        }`}
+                      >
+                        {isOverdue && <AlertTriangle className="h-3 w-3" />}
+                        {formatDate(s.next_due_date)}
                       </span>
-                      <h4 className="mt-1 text-sm font-bold text-slate-900">{s.title}</h4>
                     </div>
-                    <div className="text-right font-mono text-xs">
-                      <p className="text-[10px] text-slate-400">Jatuh Tempo</p>
-                      <p className="font-bold text-slate-800">{formatDate(s.next_due_date)}</p>
+                    {s.checklist.length > 0 && (
+                      <ul className="mt-3 space-y-1 text-xs text-slate-600">
+                        {s.checklist.map((c, idx) => (
+                          <li key={idx} className="flex items-start gap-1.5">
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                            <span>{c}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+                      <span>Terakhir: <strong>{formatDate(s.last_done_date)}</strong> • PIC: {s.assigned_to || '-'}</span>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => openExecPm(s)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                        >
+                          <Play className="h-3 w-3" /> Kerjakan
+                        </button>
+                      )}
                     </div>
                   </div>
-                  {s.checklist.length > 0 && (
-                    <ul className="mt-3 space-y-1 text-xs text-slate-600">
-                      {s.checklist.map((c, idx) => (
-                        <li key={idx} className="flex items-start gap-1.5">
-                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                          <span>{c}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -953,7 +1329,7 @@ export function EquipmentDetailPage() {
         open={partModal}
         onClose={() => setPartModal(false)}
         title={`Catat Pergantian Part — ${eq.code}`}
-        subtitle="Pilih dari stok gudang untuk pengurangan stok otomatis, atau isi part secara manual."
+        subtitle="Isi merek, rata-rata usia pakai, dan catatan durability agar sistem mengingatkan otomatis sebelum part rusak."
       >
         <form onSubmit={handleCreatePart} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -968,9 +1344,13 @@ export function EquipmentDetailPage() {
                     ...f,
                     spare_part_id: sid,
                     part_name: found ? found.name : f.part_name,
+                    part_brand: found ? found.brand : f.part_brand,
                     part_number: found ? found.part_number : f.part_number,
                     unit: found ? found.unit : f.unit,
                     unit_cost: found ? String(found.unit_price) : f.unit_cost,
+                    expected_life_days: found && found.expected_life_days ? String(found.expected_life_days) : f.expected_life_days,
+                    reminder_before_days: found && found.reminder_before_days ? String(found.reminder_before_days) : f.reminder_before_days,
+                    durability_notes: found && found.durability_notes ? found.durability_notes : f.durability_notes,
                   }));
                 }}
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
@@ -978,7 +1358,7 @@ export function EquipmentDetailPage() {
                 <option value="">— Input Manual (Di Luar Gudang) —</option>
                 {spareParts.map((sp) => (
                   <option key={sp.id} value={sp.id}>
-                    [{sp.part_code}] {sp.name} (P/N: {sp.part_number}) — Stok: {sp.stock_qty} {sp.unit}
+                    [{sp.part_code}] {sp.name} ({sp.brand || '-'}) — Stok: {sp.stock_qty} {sp.unit}
                   </option>
                 ))}
               </select>
@@ -993,6 +1373,15 @@ export function EquipmentDetailPage() {
               />
             </div>
             <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Merek Part</label>
+              <input
+                value={pForm.part_brand}
+                onChange={(e) => setPForm({ ...pForm, part_brand: e.target.value })}
+                placeholder="Contoh: Rohde & Schwarz, EBM-Papst, Yuasa"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Part Number (P/N)</label>
               <input
                 value={pForm.part_number}
@@ -1001,7 +1390,7 @@ export function EquipmentDetailPage() {
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Tanggal Penggantian *</label>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Tanggal Pemasangan / Ganti *</label>
               <input
                 required
                 type="date"
@@ -1030,6 +1419,15 @@ export function EquipmentDetailPage() {
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
                 />
               </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi *</label>
+              <input
+                required
+                value={pForm.technician_name}
+                onChange={(e) => setPForm({ ...pForm, technician_name: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">S/N Part Lama (Dilepas)</label>
@@ -1074,17 +1472,71 @@ export function EquipmentDetailPage() {
                 <option value="SCRAP">Scrap / Afkir</option>
               </select>
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi *</label>
-              <input
-                required
-                value={pForm.technician_name}
-                onChange={(e) => setPForm({ ...pForm, technician_name: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+
+            {/* Durability & Proactive Reminder Block */}
+            <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 sm:col-span-2">
+              <p className="mb-2 text-xs font-bold text-amber-900">
+                Durability &amp; Pengingat Sebelum Rusak (Opsional)
+              </p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                    Rata-rata Usia Pakai (Hari)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={pForm.expected_life_days}
+                    onChange={(e) => setPForm({ ...pForm, expected_life_days: e.target.value })}
+                    placeholder="365 untuk 1 tahun (0 = tidak dipantau)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  />
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {DURABILITY_PRESETS.slice(1, 6).map((p) => (
+                      <button
+                        key={p.days}
+                        type="button"
+                        onClick={() => setPForm({ ...pForm, expected_life_days: String(p.days) })}
+                        className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-amber-100"
+                      >
+                        {p.label.split(' (')[0]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                    Ingatkan Sebelum Habis (Hari)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={pForm.reminder_before_days}
+                    onChange={(e) => setPForm({ ...pForm, reminder_before_days: e.target.value })}
+                    placeholder="30"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Misal 30 hari: pengingat muncul 1 bulan sebelum genap usia pakai.
+                  </p>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                    Catatan Ketahanan / Durability Part &amp; Merek Ini
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={pForm.durability_notes}
+                    onChange={(e) => setPForm({ ...pForm, durability_notes: e.target.value })}
+                    placeholder="Contoh: Part ini dengan merek X rata-rata usia pakai 1 tahun operasi 24/7; lakukan pemeliharaan preventif 30 hari sebelum 1 tahun."
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Catatan</label>
+
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Catatan Tambahan</label>
               <input
                 value={pForm.notes}
                 onChange={(e) => setPForm({ ...pForm, notes: e.target.value })}
@@ -1110,6 +1562,172 @@ export function EquipmentDetailPage() {
             </button>
             <button type="submit" disabled={submitting} className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700">
               {submitting ? 'Menyimpan...' : 'Simpan Pergantian Part'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Per-Equipment Create PM Schedule Modal */}
+      <Modal
+        open={pmModal}
+        onClose={() => setPmModal(false)}
+        title={`Tambah Jadwal Preventive Maintenance — ${eq.code}`}
+        subtitle={eq.name}
+      >
+        <form onSubmit={handleCreatePm} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Judul Jadwal PM *</label>
+              <input
+                required
+                value={pmForm.title}
+                onChange={(e) => setPmForm({ ...pmForm, title: e.target.value })}
+                placeholder={`Pemeliharaan Bulanan ${eq.name}`}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Frekuensi *</label>
+              <select
+                value={pmForm.frequency_type}
+                onChange={(e) => setPmForm({ ...pmForm, frequency_type: e.target.value as FrequencyType })}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              >
+                <option value="DAILY">Harian (1 Hari)</option>
+                <option value="WEEKLY">Mingguan (7 Hari)</option>
+                <option value="MONTHLY">Bulanan (30 Hari)</option>
+                <option value="QUARTERLY">Triwulanan (90 Hari)</option>
+                <option value="SEMIANNUAL">Semesteran (180 Hari)</option>
+                <option value="ANNUAL">Tahunan (365 Hari)</option>
+                <option value="CUSTOM">Kustom (Hari)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Jatuh Tempo Berikutnya *</label>
+              <input
+                required
+                type="date"
+                value={pmForm.next_due_date}
+                onChange={(e) => setPmForm({ ...pmForm, next_due_date: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            {pmForm.frequency_type === 'CUSTOM' && (
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Interval (Hari) *</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={pmForm.interval_days}
+                  onChange={(e) => setPmForm({ ...pmForm, interval_days: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            )}
+            <div className={pmForm.frequency_type === 'CUSTOM' ? '' : 'sm:col-span-2'}>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi Penanggung Jawab (PIC)</label>
+              <input
+                value={pmForm.assigned_to}
+                onChange={(e) => setPmForm({ ...pmForm, assigned_to: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Checklist Pekerjaan (1 baris per item)</label>
+              <textarea
+                rows={4}
+                value={pmForm.checklistText}
+                onChange={(e) => setPmForm({ ...pmForm, checklistText: e.target.value })}
+                placeholder={'Cek indikator normal & suhu\nUkur parameter utama\nBersihkan filter udara'}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+            <button type="button" onClick={() => setPmModal(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
+              Batal
+            </button>
+            <button type="submit" disabled={submitting} className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white">
+              Simpan Jadwal PM
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Per-Equipment Execute PM Modal */}
+      <Modal
+        open={Boolean(execPm)}
+        onClose={() => setExecPm(null)}
+        title={`Eksekusi PM — ${eq.code}`}
+        subtitle={`${execPm?.title} (Otomatis mencatat log pemeliharaan & menggeser jadwal berikutnya)`}
+      >
+        <form onSubmit={handleCompletePm} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Tanggal Pelaksanaan *</label>
+              <input
+                required
+                type="date"
+                value={execPmForm.done_date}
+                onChange={(e) => setExecPmForm({ ...execPmForm, done_date: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Kondisi Akhir Alat</label>
+              <select
+                value={execPmForm.condition_after}
+                onChange={(e) => setExecPmForm({ ...execPmForm, condition_after: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              >
+                <option value="NORMAL">Normal / Serviceable</option>
+                <option value="DEGRADED">Degraded / Terbatas</option>
+                <option value="MAINTENANCE">Perlu Tindak Lanjut</option>
+                <option value="FAULT">Gangguan / U/S</option>
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Hasil Pelaksanaan / Checklist *</label>
+              <textarea
+                required
+                rows={4}
+                value={execPmForm.actions_taken}
+                onChange={(e) => setExecPmForm({ ...execPmForm, actions_taken: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Parameter Pengukuran</label>
+              <input
+                value={execPmForm.measurements}
+                onChange={(e) => setExecPmForm({ ...execPmForm, measurements: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi *</label>
+              <input
+                required
+                value={execPmForm.technician_name}
+                onChange={(e) => setExecPmForm({ ...execPmForm, technician_name: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Pemeriksa / Supervisor</label>
+              <input
+                value={execPmForm.supervisor_name}
+                onChange={(e) => setExecPmForm({ ...execPmForm, supervisor_name: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+            <button type="button" onClick={() => setExecPm(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
+              Batal
+            </button>
+            <button type="submit" disabled={submitting} className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-700">
+              <CalendarClock className="h-4 w-4" /> Selesaikan PM
             </button>
           </div>
         </form>

@@ -178,3 +178,22 @@ export function calcAgeString(dateStr: string | null | undefined): string {
   if (rem === 0) return `${years} tahun`;
   return `${years} thn ${rem} bln`;
 }
+
+export const DURABILITY_PRESETS = [
+  { label: 'Tidak dipantau (0)', days: 0 },
+  { label: '3 Bulan (90 hari)', days: 90 },
+  { label: '6 Bulan (180 hari)', days: 180 },
+  { label: '1 Tahun (365 hari)', days: 365 },
+  { label: '2 Tahun (730 hari)', days: 730 },
+  { label: '3 Tahun (1095 hari)', days: 1095 },
+  { label: '4 Tahun (1460 hari)', days: 1460 },
+  { label: '5 Tahun (1825 hari)', days: 1825 },
+];
+
+export function formatLifeDays(days: number | null | undefined): string {
+  const d = Number(days) || 0;
+  if (d <= 0) return 'Tidak ditentukan';
+  if (d % 365 === 0) return `${d / 365} Tahun (${d} hari)`;
+  if (d % 30 === 0 && d < 365) return `${d / 30} Bulan (${d} hari)`;
+  return `${d} Hari`;
+}

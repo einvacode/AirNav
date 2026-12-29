@@ -1,16 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CalendarClock, CheckCircle2, Play, Plus, AlertTriangle, Clock, Trash2 } from 'lucide-react';
+import { CalendarClock, CheckCircle2, Gauge, Play, Plus, AlertTriangle, Clock, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { Equipment, FrequencyType, PmSchedule } from '../types';
+import type { Equipment, FrequencyType, PartReplacement, PmSchedule } from '../types';
 import { CategoryBadge } from '../components/Badges';
-import { formatDate, FREQ_LABELS } from '../lib/constants';
+import { formatDate, formatLifeDays, FREQ_LABELS } from '../lib/constants';
 import { Modal } from '../components/Modal';
 
 export function SchedulesPage() {
   const { canEdit, isAdmin, user } = useAuth();
   const [schedules, setSchedules] = useState<PmSchedule[]>([]);
+  const [durabilityAlerts, setDurabilityAlerts] = useState<PartReplacement[]>([]);
   const [equipmentList, setEquipmentList] = useState<Equipment[]>([]);
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [loading, setLoading] = useState(true);
@@ -56,6 +57,7 @@ export function SchedulesPage() {
 
   useEffect(() => {
     api.get<Equipment[]>('/equipment').then(setEquipmentList).catch(() => {});
+    api.get<PartReplacement[]>('/parts/durability/reminders?status=ALERT').then(setDurabilityAlerts).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -141,6 +143,42 @@ export function SchedulesPage() {
           </button>
         )}
       </div>
+
+      {/* Proactive Part Durability Banner */}
+      {durabilityAlerts.length > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50/70 p-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+              <Gauge className="h-4 w-4 text-amber-700" />
+              {durabilityAlerts.length} Part Terpasang Mendekati Batas Usia Pakai (Rawat/Ganti Preventif Sebelum Rusak)
+            </div>
+            <Link to="/parts" className="text-xs font-bold text-sky-700 hover:underline">
+              Kelola di Tracker Durability →
+            </Link>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2">
+            {durabilityAlerts.slice(0, 4).map((pa) => (
+              <Link
+                key={pa.id}
+                to={`/equipment/${pa.equipment_id}`}
+                className="flex items-center justify-between gap-2 rounded-xl bg-white px-3.5 py-2.5 text-xs ring-1 ring-amber-200 hover:bg-amber-50/40"
+              >
+                <div className="min-w-0">
+                  <p className="truncate font-bold text-slate-800">
+                    {pa.equipment_code} • {pa.part_name} {pa.part_brand ? `(${pa.part_brand})` : ''}
+                  </p>
+                  <p className="truncate text-[11px] text-slate-500">
+                    Usia rata-rata: {formatLifeDays(pa.expected_life_days)} • Target: {formatDate(pa.next_service_due)}
+                  </p>
+                </div>
+                <span className="shrink-0 rounded-md bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-800">
+                  {pa.durability_status === 'EXPIRED' ? `Lewat ${Math.abs(pa.days_remaining || 0)}h` : `Sisa ${pa.days_remaining}h`}
+                </span>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Filter Pills */}
       <div className="flex flex-wrap gap-2 rounded-2xl border border-slate-200/80 bg-white p-3 shadow-xs">

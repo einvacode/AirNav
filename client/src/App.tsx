@@ -10,6 +10,7 @@ import { PartsPage } from './pages/PartsPage';
 import { SchedulesPage } from './pages/SchedulesPage';
 import { QrLabelsPage } from './pages/QrLabelsPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { BackupSyncPage } from './pages/BackupSyncPage';
 import { UsersSettingsPage } from './pages/UsersSettingsPage';
 
 function AppRoutes() {
@@ -38,6 +39,7 @@ function AppRoutes() {
         <Route path="/schedules" element={<SchedulesPage />} />
         <Route path="/qr-labels" element={<QrLabelsPage />} />
         <Route path="/reports" element={<ReportsPage />} />
+        <Route path="/backup" element={<BackupSyncPage />} />
         <Route path="/settings" element={<UsersSettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

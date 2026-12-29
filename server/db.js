@@ -120,6 +120,9 @@ export function initDatabase() {
       min_stock INTEGER NOT NULL DEFAULT 2,
       unit TEXT NOT NULL DEFAULT 'Unit',
       unit_price REAL DEFAULT 0,
+      expected_life_days INTEGER DEFAULT 0,
+      reminder_before_days INTEGER DEFAULT 30,
+      durability_notes TEXT DEFAULT '',
       notes TEXT DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
@@ -131,6 +134,7 @@ export function initDatabase() {
       spare_part_id INTEGER REFERENCES spare_parts(id) ON DELETE SET NULL,
       replacement_date TEXT NOT NULL,
       part_name TEXT NOT NULL,
+      part_brand TEXT DEFAULT '',
       part_number TEXT DEFAULT '',
       quantity INTEGER NOT NULL DEFAULT 1,
       unit TEXT DEFAULT 'Unit',
@@ -139,6 +143,11 @@ export function initDatabase() {
       reason TEXT NOT NULL DEFAULT 'RUSAK' CHECK(reason IN ('RUSAK', 'UMUR_PAKAI', 'PREVENTIVE', 'UPGRADE', 'LAINNYA')),
       old_part_disposition TEXT DEFAULT 'DISIMPAN' CHECK(old_part_disposition IN ('SCRAP', 'KIRIM_REPAIR', 'KALIBRASI', 'DISIMPAN')),
       unit_cost REAL DEFAULT 0,
+      expected_life_days INTEGER DEFAULT 0,
+      reminder_before_days INTEGER DEFAULT 30,
+      durability_notes TEXT DEFAULT '',
+      next_service_due TEXT,
+      is_active_installed INTEGER NOT NULL DEFAULT 1,
       technician_name TEXT NOT NULL,
       notes TEXT DEFAULT '',
       created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -180,7 +189,181 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_pm_due ON pm_schedules(next_due_date);
   `);
 
+  runMigrations();
   seedInitialData();
+  ensureDurabilityAndAllEquipmentPm();
+}
+
+function addColumnIfMissing(table, colDef) {
+  const colName = colDef.trim().split(/\s+/)[0];
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === colName)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+  }
+}
+
+function runMigrations() {
+  addColumnIfMissing('spare_parts', 'expected_life_days INTEGER DEFAULT 0');
+  addColumnIfMissing('spare_parts', 'reminder_before_days INTEGER DEFAULT 30');
+  addColumnIfMissing('spare_parts', "durability_notes TEXT DEFAULT ''");
+
+  addColumnIfMissing('part_replacements', "part_brand TEXT DEFAULT ''");
+  addColumnIfMissing('part_replacements', 'expected_life_days INTEGER DEFAULT 0');
+  addColumnIfMissing('part_replacements', 'reminder_before_days INTEGER DEFAULT 30');
+  addColumnIfMissing('part_replacements', "durability_notes TEXT DEFAULT ''");
+  addColumnIfMissing('part_replacements', 'next_service_due TEXT');
+  addColumnIfMissing('part_replacements', 'is_active_installed INTEGER NOT NULL DEFAULT 1');
+
+  db.exec('CREATE INDEX IF NOT EXISTS idx_part_rep_due ON part_replacements(next_service_due);');
+}
+
+function ensureDurabilityAndAllEquipmentPm() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  // 1. Ensure every seeded equipment has at least one PM schedule
+  const vccs = db.prepare("SELECT id FROM equipment WHERE code = 'COM-VCCS-001'").get();
+  if (vccs) {
+    const cnt = db.prepare('SELECT COUNT(*) c FROM pm_schedules WHERE equipment_id = ?').get(vccs.id).c;
+    if (cnt === 0) {
+      db.prepare(`
+        INSERT INTO pm_schedules (equipment_id, title, frequency_type, interval_days, checklist, last_done_date, next_due_date, assigned_to, is_active, notes)
+        VALUES (?, ?, 'MONTHLY', 30, ?, ?, ?, 'Andi Pratama, A.Md.T.', 1, ?)
+      `).run(
+        vccs.id,
+        'Pemeliharaan Bulanan VCCS Switch A/B & Working Positions',
+        JSON.stringify([
+          'Uji Failover Switch Central A ke B',
+          'Cek Redundant Power Supply 48V DC',
+          'Verifikasi Sinkronisasi Waktu NTP & Voice Recorder',
+          'Bersihkan Filter Rak & Cek Suhu Kabinet VCCS',
+        ]),
+        fmt(-20),
+        fmt(10),
+        'Lakukan pengujian failover pada jam trafik rendah.'
+      );
+    }
+  }
+
+  const adsb = db.prepare("SELECT id FROM equipment WHERE code = 'SUR-ADSB-001'").get();
+  if (adsb) {
+    const cnt = db.prepare('SELECT COUNT(*) c FROM pm_schedules WHERE equipment_id = ?').get(adsb.id).c;
+    if (cnt === 0) {
+      db.prepare(`
+        INSERT INTO pm_schedules (equipment_id, title, frequency_type, interval_days, checklist, last_done_date, next_due_date, assigned_to, is_active, notes)
+        VALUES (?, ?, 'MONTHLY', 30, ?, ?, ?, 'Andi Pratama, A.Md.T.', 1, ?)
+      `).run(
+        adsb.id,
+        'Pemeliharaan Bulanan ADS-B Ground Station & Antena 1090MHz',
+        JSON.stringify([
+          'Verifikasi GPS Lock & Sinkronisasi 1PPS',
+          'Cek Sensitivitas Receiver Dual Channel A/B',
+          'Periksa Konektor N-Type & Sealant Anti Air Antena',
+          'Verifikasi Kontinuitas ASTERIX Cat-021 ke ATM',
+        ]),
+        fmt(-24),
+        fmt(6),
+        'Cek fisik antena di rooftop terutama saat musim hujan.'
+      );
+    }
+  }
+
+  // 2. Populate durability benchmarks on seeded spare parts if not yet set
+  const durabilityMap = [
+    ['SP-COM-001', 1825, 60, 'Modul PA Rohde & Schwarz rata-rata usia pakai 5 tahun pada operasi 24/7; lakukan uji thermal & TX power rutin.'],
+    ['SP-COM-002', 365, 30, 'Cooling Fan Rohde & Schwarz rata-rata usia pakai 1 tahun pada operasi 24/7. Lakukan pengecekan & penggantian preventif 30 hari sebelum genap 1 tahun agar tidak terjadi Fan Fault.'],
+    ['SP-NAV-001', 1460, 60, 'MSG Board Leonardo/Selex rata-rata usia pakai 4 tahun; pantau kestabilan modulasi 30Hz menjelang tahun ke-4.'],
+    ['SP-SUR-001', 1095, 45, 'Seal & Bearing Kit Thales rata-rata usia pakai 3 tahun pada putaran 12 RPM kontinu; jadwalkan overhaul sebelum timbul getaran.'],
+    ['SP-ATM-001', 1095, 45, 'HDD SAS Enterprise HPE rata-rata usia pakai 3 tahun operasi server 24/7; siapkan penggantian preventif sebelum muncul bad sector.'],
+    ['SP-SUP-001', 1095, 60, 'Baterai VRLA Yuasa/Panasonic rata-rata usia pakai 3 tahun; lakukan uji impedansi & beban 2 bulan sebelum usia 3 tahun.'],
+    ['SP-SUP-002', 180, 21, 'Filter Oli & Solar Perkins rata-rata usia pakai 6 bulan (atau 250 jam operasi); ganti preventif sebelum filter jenuh.'],
+  ];
+
+  const updSp = db.prepare(`
+    UPDATE spare_parts
+    SET expected_life_days = ?, reminder_before_days = ?, durability_notes = ?
+    WHERE part_code = ? AND (expected_life_days IS NULL OR expected_life_days = 0)
+  `);
+  for (const [code, days, rem, note] of durabilityMap) {
+    updSp.run(days, rem, note, code);
+  }
+
+  // 3. Backfill durability on existing part_replacements that don't have it yet
+  const repsWithoutLife = db.prepare(`
+    SELECT r.id, r.replacement_date, r.spare_part_id, sp.brand, sp.expected_life_days, sp.reminder_before_days, sp.durability_notes
+    FROM part_replacements r
+    LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
+    WHERE (r.expected_life_days IS NULL OR r.expected_life_days = 0) AND sp.expected_life_days > 0
+  `).all();
+
+  const updRep = db.prepare(`
+    UPDATE part_replacements
+    SET part_brand = CASE WHEN part_brand = '' THEN ? ELSE part_brand END,
+        expected_life_days = ?,
+        reminder_before_days = ?,
+        durability_notes = ?,
+        next_service_due = ?
+    WHERE id = ?
+  `);
+  for (const r of repsWithoutLife) {
+    const due = addDays(new Date(r.replacement_date + 'T00:00:00'), r.expected_life_days);
+    updRep.run(r.brand || '', r.expected_life_days, r.reminder_before_days || 30, r.durability_notes || '', due, r.id);
+  }
+
+  // 4. Add 2 realistic near-due durability examples (installed ~11 months ago with 1-year life!) if not present
+  const existingNearDue = db.prepare("SELECT COUNT(*) c FROM part_replacements WHERE new_serial_number = 'FAN-VCCS-2025-1102'").get().c;
+  if (existingNearDue === 0 && vccs) {
+    const tech = db.prepare("SELECT id FROM users WHERE username = 'teknisi'").get();
+    const installed11MoAgo = fmt(-345); // 20 days left before 1-year (365 days) limit!
+    const dueIn20Days = addDays(new Date(installed11MoAgo + 'T00:00:00'), 365);
+    db.prepare(`
+      INSERT INTO part_replacements (
+        equipment_id, spare_part_id, replacement_date, part_name, part_brand, part_number,
+        quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+        unit_cost, expected_life_days, reminder_before_days, durability_notes, next_service_due,
+        is_active_installed, technician_name, notes, created_by
+      ) VALUES (?, NULL, ?, ?, ?, ?, 2, 'Pcs', ?, ?, 'PREVENTIVE', 'SCRAP', 1850000, 365, 30, ?, ?, 1, 'Andi Pratama, A.Md.T.', ?, ?)
+    `).run(
+      vccs.id,
+      installed11MoAgo,
+      'Cooling Fan Tray Rak VCCS 48V DC',
+      'EBM-Papst',
+      'EBM-4114NH3',
+      'FAN-VCCS-2024-0821',
+      'FAN-VCCS-2025-1102',
+      'Kipas EBM-Papst 48V pada rak VCCS rata-rata usia pakai 1 tahun (operasi 24/7). Jadwalkan pemeliharaan/penggantian preventif 30 hari sebelum genap 1 tahun agar tidak rusak mendadak.',
+      dueIn20Days,
+      'Dipasang saat PM tahunan; aktif dipantau reminder 1 tahun.',
+      tech ? tech.id : null
+    );
+  }
+
+  const existingNearDue2 = db.prepare("SELECT COUNT(*) c FROM part_replacements WHERE new_serial_number = 'SURGE-ADSB-2025-04'").get().c;
+  if (existingNearDue2 === 0 && adsb) {
+    const tech = db.prepare("SELECT id FROM users WHERE username = 'teknisi'").get();
+    const installed355Ago = fmt(-355); // 10 days left before 1-year limit!
+    const dueIn10Days = addDays(new Date(installed355Ago + 'T00:00:00'), 365);
+    db.prepare(`
+      INSERT INTO part_replacements (
+        equipment_id, spare_part_id, replacement_date, part_name, part_brand, part_number,
+        quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+        unit_cost, expected_life_days, reminder_before_days, durability_notes, next_service_due,
+        is_active_installed, technician_name, notes, created_by
+      ) VALUES (?, NULL, ?, ?, ?, ?, 1, 'Unit', ?, ?, 'PREVENTIVE', 'DISIMPAN', 2750000, 365, 30, ?, ?, 1, 'Andi Pratama, A.Md.T.', ?, ?)
+    `).run(
+      adsb.id,
+      installed355Ago,
+      'RF Surge Arrester 1090 MHz N-Type',
+      'Huber+Suhner',
+      'HS-3402.17.0044',
+      'SURGE-ADSB-2024-01',
+      'SURGE-ADSB-2025-04',
+      'Surge Arrester Huber+Suhner area outdoor rata-rata usia pakai optimal 1 tahun (paparan petir & cuaca). Cek insulasi & ganti preventif sebelum 1 tahun.',
+      dueIn10Days,
+      'Dipasang pada jalur feeder antena utama rooftop.',
+      tech ? tech.id : null
+    );
+  }
 }
 
 function addDays(baseDate, offsetDays) {

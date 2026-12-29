@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Gauge,
   PackageOpen,
   Radio,
   Wrench,
@@ -22,7 +23,7 @@ import {
   Legend,
 } from 'recharts';
 import { api } from '../lib/api';
-import { CATEGORY_META, formatDate, REASON_LABELS } from '../lib/constants';
+import { CATEGORY_META, formatDate, formatLifeDays, REASON_LABELS } from '../lib/constants';
 import { CategoryBadge, MaintTypeBadge, StatusBadge } from '../components/Badges';
 
 interface DashboardData {
@@ -36,6 +37,7 @@ interface DashboardData {
     pm_overdue: number;
     pm_due_soon: number;
     low_stock_count: number;
+    durability_alert_count: number;
     total_maintenance: number;
     total_replacements: number;
   };
@@ -43,6 +45,7 @@ interface DashboardData {
   monthly_trend: { month: string; preventive: number; corrective: number; other: number }[];
   urgent_schedules: any[];
   low_stock_parts: any[];
+  durability_alerts: any[];
   recent_maintenance: any[];
   recent_replacements: any[];
 }
@@ -149,13 +152,15 @@ export function DashboardPage() {
 
         <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500">Stok Part Menipis</span>
-            <div className="rounded-lg bg-rose-50 p-2 text-rose-600">
-              <PackageOpen className="h-4 w-4" />
+            <span className="text-xs font-semibold text-slate-500">Reminder Usia Part</span>
+            <div className="rounded-lg bg-amber-50 p-2 text-amber-600">
+              <Gauge className="h-4 w-4" />
             </div>
           </div>
-          <p className="mt-3 font-mono text-3xl font-extrabold text-rose-600">{kpis.low_stock_count}</p>
-          <p className="mt-1 text-xs text-slate-500">Item pada / di bawah stok min.</p>
+          <p className="mt-3 font-mono text-3xl font-extrabold text-amber-600">{kpis.durability_alert_count || 0}</p>
+          <p className="mt-1 text-xs text-slate-500">
+            Part mendekati batas usia • <span className="font-semibold text-rose-600">{kpis.low_stock_count} Stok Menipis</span>
+          </p>
         </div>
 
         <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
@@ -218,6 +223,87 @@ export function DashboardPage() {
             </ResponsiveContainer>
           </div>
         </div>
+      </div>
+
+      {/* Part Durability Proactive Reminder Panel */}
+      <div className="rounded-2xl border border-amber-200/90 bg-white p-5 shadow-xs">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="rounded-lg bg-amber-50 p-1.5 text-amber-600">
+              <Gauge className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Reminder Usia Pakai Part (Pemeliharaan Preventif Sebelum Rusak)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Part terpasang yang mendekati rata-rata usia pakainya berdasarkan catatan durability per merek.
+              </p>
+            </div>
+          </div>
+          <Link to="/parts" className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline">
+            Buka Tracker Durability <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        </div>
+
+        {!data.durability_alerts || data.durability_alerts.length === 0 ? (
+          <p className="rounded-xl bg-emerald-50 p-4 text-xs font-medium text-emerald-700">
+            Seluruh part yang dipantau usia pakainya masih berada dalam batas aman.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {data.durability_alerts.map((pa) => {
+              const isExpired = pa.durability_status === 'EXPIRED';
+              return (
+                <div
+                  key={pa.id}
+                  className={`rounded-xl border p-4 ${
+                    isExpired ? 'border-rose-200 bg-rose-50/40' : 'border-amber-200 bg-amber-50/40'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <CategoryBadge category={pa.equipment_category} />
+                        <Link
+                          to={`/equipment/${pa.equipment_id}`}
+                          className="font-mono text-xs font-bold text-[#0B2545] hover:text-sky-600 hover:underline"
+                        >
+                          {pa.equipment_code}
+                        </Link>
+                        {pa.part_brand && (
+                          <span className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-sky-800 ring-1 ring-slate-200">
+                            Merek: {pa.part_brand}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs font-bold text-slate-900">{pa.part_name}</p>
+                      <p className="text-[11px] text-slate-500">
+                        Rata-rata usia: {formatLifeDays(pa.expected_life_days)} • Target rawat: {formatDate(pa.next_service_due)}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold ${
+                        isExpired ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {isExpired ? `Lewat ${Math.abs(pa.days_remaining)} hari` : `Sisa ${pa.days_remaining} hari`}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className={`h-full rounded-full ${isExpired ? 'bg-rose-500' : 'bg-amber-500'}`}
+                      style={{ width: `${Math.min(100, pa.usage_pct || 0)}%` }}
+                    />
+                  </div>
+                  {pa.durability_notes && (
+                    <p className="mt-2 line-clamp-2 text-[11px] text-slate-700">{pa.durability_notes}</p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Alerts Row: Urgent PM + Low Stock */}

@@ -1,6 +1,7 @@
 import express from 'express';
 import { db } from '../db.js';
 import { requireAuth } from '../auth.js';
+import { enrichDurability } from '../durability.js';
 
 const router = express.Router();
 
@@ -102,6 +103,22 @@ router.get('/', requireAuth, (req, res) => {
   const totalReplacements = db.prepare('SELECT COUNT(*) as c FROM part_replacements').get().c;
   const totalMaintenance = db.prepare('SELECT COUNT(*) as c FROM maintenance_logs').get().c;
 
+  // Part durability alerts (EXPIRED or within reminder_before_days)
+  const durabilityAlerts = db.prepare(`
+    SELECT
+      r.*,
+      e.code AS equipment_code,
+      e.name AS equipment_name,
+      e.category AS equipment_category,
+      e.location AS equipment_location
+    FROM part_replacements r
+    JOIN equipment e ON e.id = r.equipment_id
+    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0
+  `).all()
+    .map(enrichDurability)
+    .filter((r) => r.durability_status === 'EXPIRED' || r.durability_status === 'REMINDER')
+    .sort((a, b) => (a.days_remaining ?? 9999) - (b.days_remaining ?? 9999));
+
   res.json({
     kpis: {
       total_equipment: eqStats.total || 0,
@@ -113,6 +130,7 @@ router.get('/', requireAuth, (req, res) => {
       pm_overdue: pmStats.overdue || 0,
       pm_due_soon: pmStats.due_soon || 0,
       low_stock_count: lowStockParts.length,
+      durability_alert_count: durabilityAlerts.length,
       total_maintenance: totalMaintenance,
       total_replacements: totalReplacements,
     },
@@ -120,6 +138,7 @@ router.get('/', requireAuth, (req, res) => {
     monthly_trend: monthlyTrend,
     urgent_schedules: urgentSchedules,
     low_stock_parts: lowStockParts,
+    durability_alerts: durabilityAlerts.slice(0, 8),
     recent_maintenance: recentMaintenance,
     recent_replacements: recentReplacements,
   });
