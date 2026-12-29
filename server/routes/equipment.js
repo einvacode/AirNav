@@ -5,9 +5,33 @@ import { enrichDurability } from '../durability.js';
 
 const router = express.Router();
 
-// GET /api/equipment
+// GET /api/equipment/options?search=...&limit=30 (Lightweight searchable picker for thousands of equipment)
+router.get('/options', requireAuth, (req, res) => {
+  const search = String(req.query.search || '').trim();
+  const limit = Math.min(100, Math.max(5, Number(req.query.limit) || 30));
+  if (search) {
+    const q = `%${search}%`;
+    const rows = db.prepare(`
+      SELECT id, code, name, category, location, status
+      FROM equipment
+      WHERE code LIKE ? OR name LIKE ? OR serial_number LIKE ? OR location LIKE ?
+      ORDER BY CASE WHEN UPPER(code) LIKE UPPER(?) THEN 0 ELSE 1 END, code ASC
+      LIMIT ?
+    `).all(q, q, q, q, `${search}%`, limit);
+    return res.json(rows);
+  }
+  const rows = db.prepare(`
+    SELECT id, code, name, category, location, status
+    FROM equipment
+    ORDER BY category ASC, code ASC
+    LIMIT ?
+  `).all(limit);
+  res.json(rows);
+});
+
+// GET /api/equipment (Supports fast server-side pagination when ?page= or ?limit= is given)
 router.get('/', requireAuth, (req, res) => {
-  const { search = '', category = '', status = '' } = req.query;
+  const { search = '', category = '', status = '', page, limit } = req.query;
   const conditions = [];
   const params = [];
 
@@ -26,18 +50,56 @@ router.get('/', requireAuth, (req, res) => {
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db.prepare(`
-    SELECT
-      e.*,
-      (SELECT COUNT(*) FROM maintenance_logs m WHERE m.equipment_id = e.id) AS maintenance_count,
-      (SELECT COUNT(*) FROM part_replacements r WHERE r.equipment_id = e.id) AS replacement_count,
-      (SELECT MAX(start_date) FROM maintenance_logs m WHERE m.equipment_id = e.id) AS last_maintenance_date,
-      (SELECT MIN(next_due_date) FROM pm_schedules p WHERE p.equipment_id = e.id AND p.is_active = 1) AS next_pm_date
-    FROM equipment e
-    ${where}
-    ORDER BY e.category ASC, e.code ASC
-  `).all(...params);
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
 
+  const total = db.prepare(`SELECT COUNT(*) AS c FROM equipment e ${where}`).get(...params).c;
+
+  const rows = isPaginated
+    ? db.prepare(`SELECT e.* FROM equipment e ${where} ORDER BY e.category ASC, e.code ASC LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(`SELECT e.* FROM equipment e ${where} ORDER BY e.category ASC, e.code ASC`).all(...params);
+
+  // Batch-load aggregated stats ONLY for the visible rows (eliminates N+1 subqueries!)
+  if (rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const ph = ids.map(() => '?').join(',');
+
+    const maintStats = new Map(
+      db.prepare(`SELECT equipment_id, COUNT(*) AS cnt, MAX(start_date) AS last_dt FROM maintenance_logs WHERE equipment_id IN (${ph}) GROUP BY equipment_id`)
+        .all(...ids)
+        .map((x) => [x.equipment_id, x])
+    );
+    const repStats = new Map(
+      db.prepare(`SELECT equipment_id, COUNT(*) AS cnt FROM part_replacements WHERE equipment_id IN (${ph}) GROUP BY equipment_id`)
+        .all(...ids)
+        .map((x) => [x.equipment_id, x.cnt])
+    );
+    const pmStats = new Map(
+      db.prepare(`SELECT equipment_id, MIN(next_due_date) AS next_dt FROM pm_schedules WHERE equipment_id IN (${ph}) AND is_active = 1 GROUP BY equipment_id`)
+        .all(...ids)
+        .map((x) => [x.equipment_id, x.next_dt])
+    );
+
+    for (const r of rows) {
+      const ms = maintStats.get(r.id);
+      r.maintenance_count = ms ? ms.cnt : 0;
+      r.last_maintenance_date = ms ? ms.last_dt : null;
+      r.replacement_count = repStats.get(r.id) || 0;
+      r.next_pm_date = pmStats.get(r.id) || null;
+    }
+  }
+
+  if (isPaginated) {
+    return res.json({
+      items: rows,
+      total,
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
+  }
   res.json(rows);
 });
 
@@ -68,7 +130,7 @@ router.get('/:id', requireAuth, (req, res) => {
     return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
   }
 
-  const maintenance = db.prepare(`
+  const maintenanceRaw = db.prepare(`
     SELECT * FROM maintenance_logs
     WHERE equipment_id = ?
     ORDER BY start_date DESC, id DESC
@@ -81,6 +143,18 @@ router.get('/:id', requireAuth, (req, res) => {
     WHERE r.equipment_id = ?
     ORDER BY r.replacement_date DESC, r.id DESC
   `).all(id).map(enrichDurability);
+
+  const partsByMaint = new Map();
+  for (const rp of replacements) {
+    if (!rp.maintenance_id) continue;
+    if (!partsByMaint.has(rp.maintenance_id)) partsByMaint.set(rp.maintenance_id, []);
+    partsByMaint.get(rp.maintenance_id).push(rp);
+  }
+  const maintenance = maintenanceRaw.map((m) => ({
+    ...m,
+    replaced_parts: partsByMaint.get(m.id) || [],
+    parts_replaced_count: (partsByMaint.get(m.id) || []).length,
+  }));
 
   const today = new Date().toISOString().slice(0, 10);
   const in7Days = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);

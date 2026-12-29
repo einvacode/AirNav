@@ -12,10 +12,11 @@ import {
   FileSpreadsheet,
   Edit2,
   Trash2,
+  Search,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { Equipment, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
+import type { PaginatedResponse, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
 import { CategoryBadge } from '../components/Badges';
 import {
   DISPOSITION_LABELS,
@@ -28,16 +29,33 @@ import {
 } from '../lib/constants';
 import { exportPartsReportPdf } from '../lib/pdfExport';
 import { Modal } from '../components/Modal';
+import { Pagination } from '../components/Pagination';
+import { EquipmentPicker } from '../components/EquipmentPicker';
 
 export function PartsPage() {
   const { canEdit, isAdmin, user, settings } = useAuth();
   const [tab, setTab] = useState<'durability' | 'replacements' | 'inventory'>('durability');
+
+  // Shared pagination + search per active tab
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loading, setLoading] = useState(true);
+
   const [durabilityList, setDurabilityList] = useState<PartReplacement[]>([]);
+  const [durabilityAlertCount, setDurabilityAlertCount] = useState(0);
   const [durabilityFilter, setDurabilityFilter] = useState<'ALL' | 'ALERT' | 'HEALTHY'>('ALL');
+
   const [replacements, setReplacements] = useState<PartReplacement[]>([]);
   const [inventory, setInventory] = useState<SparePart[]>([]);
-  const [equipmentList, setEquipmentList] = useState<Equipment[]>([]);
+  const [lowCount, setLowCount] = useState(0);
   const [lowOnly, setLowOnly] = useState(false);
+
+  // Full spare parts dropdown only loaded when modal opens
+  const [modalSpareParts, setModalSpareParts] = useState<SparePart[]>([]);
 
   // Modals
   const [repModal, setRepModal] = useState(false);
@@ -90,25 +108,87 @@ export function PartsPage() {
   const [stockForm, setStockForm] = useState({ movement_type: 'IN', quantity: '1', notes: '' });
   const [saving, setSaving] = useState(false);
 
-  const loadAll = () => {
-    api.get<PartReplacement[]>('/parts/durability/reminders').then(setDurabilityList).catch(() => {});
-    api.get<PartReplacement[]>('/parts/replacements/list').then(setReplacements).catch(() => {});
-    api.get<SparePart[]>(`/parts${lowOnly ? '?low_stock=1' : ''}`).then(setInventory).catch(() => {});
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const loadActiveTab = () => {
+    setLoading(true);
+    const qs = new URLSearchParams({ page: String(page), limit: String(limit) });
+    if (debouncedSearch) qs.set('search', debouncedSearch);
+
+    if (tab === 'durability') {
+      if (durabilityFilter !== 'ALL') qs.set('status', durabilityFilter);
+      api
+        .get<PaginatedResponse<PartReplacement>>(`/parts/durability/reminders?${qs.toString()}`)
+        .then((res) => {
+          setDurabilityList(res.items);
+          setTotal(res.total);
+          setTotalPages(res.total_pages);
+          setDurabilityAlertCount(res.alert_total ?? 0);
+        })
+        .finally(() => setLoading(false));
+    } else if (tab === 'replacements') {
+      api
+        .get<PaginatedResponse<PartReplacement>>(`/parts/replacements/list?${qs.toString()}`)
+        .then((res) => {
+          setReplacements(res.items);
+          setTotal(res.total);
+          setTotalPages(res.total_pages);
+        })
+        .finally(() => setLoading(false));
+    } else {
+      if (lowOnly) qs.set('low_stock', '1');
+      api
+        .get<PaginatedResponse<SparePart>>(`/parts?${qs.toString()}`)
+        .then((res) => {
+          setInventory(res.items);
+          setTotal(res.total);
+          setTotalPages(res.total_pages);
+          setLowCount(res.low_total ?? 0);
+        })
+        .finally(() => setLoading(false));
+    }
   };
 
   useEffect(() => {
-    loadAll();
-  }, [lowOnly]);
+    loadActiveTab();
+  }, [tab, page, limit, debouncedSearch, durabilityFilter, lowOnly]);
+
+  // Initial badge counts
+  useEffect(() => {
+    api
+      .get<PaginatedResponse<SparePart>>('/parts?page=1&limit=1')
+      .then((r) => setLowCount(r.low_total ?? 0))
+      .catch(() => {});
+    api
+      .get<PaginatedResponse<PartReplacement>>('/parts/durability/reminders?page=1&limit=1')
+      .then((r) => setDurabilityAlertCount(r.alert_total ?? 0))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
-    api.get<Equipment[]>('/equipment').then(setEquipmentList).catch(() => {});
-  }, []);
+    if (repModal) {
+      api.get<SparePart[]>('/parts').then(setModalSpareParts).catch(() => {});
+    }
+  }, [repModal]);
 
   useEffect(() => {
     if (user?.full_name) {
       setRepForm((f) => ({ ...f, technician_name: f.technician_name || user.full_name }));
     }
   }, [user]);
+
+  const switchTab = (next: 'durability' | 'replacements' | 'inventory') => {
+    setTab(next);
+    setPage(1);
+    setSearch('');
+    setDebouncedSearch('');
+  };
 
   const openPreventiveReplace = (oldPart: PartReplacement) => {
     setRepForm({
@@ -153,6 +233,7 @@ export function PartsPage() {
       setRepModal(false);
       setRepForm((f) => ({
         ...f,
+        equipment_id: '',
         spare_part_id: '',
         supersedes_replacement_id: '',
         part_name: '',
@@ -163,7 +244,7 @@ export function PartsPage() {
         durability_notes: '',
         notes: '',
       }));
-      loadAll();
+      loadActiveTab();
     } finally {
       setSaving(false);
     }
@@ -227,7 +308,7 @@ export function PartsPage() {
       if (editingSp) await api.put(`/parts/${editingSp.id}`, payload);
       else await api.post('/parts', payload);
       setSpModal(false);
-      loadAll();
+      loadActiveTab();
     } finally {
       setSaving(false);
     }
@@ -245,7 +326,7 @@ export function PartsPage() {
       });
       setStockModal(null);
       setStockForm({ movement_type: 'IN', quantity: '1', notes: '' });
-      loadAll();
+      loadActiveTab();
     } finally {
       setSaving(false);
     }
@@ -256,437 +337,466 @@ export function PartsPage() {
     setHistoryModal({ part, rows });
   };
 
-  const lowCount = inventory.filter((sp) => sp.stock_qty <= sp.min_stock).length;
-  const durabilityAlertCount = durabilityList.filter(
-    (d) => d.durability_status === 'EXPIRED' || d.durability_status === 'REMINDER'
-  ).length;
-  const filteredDurability = durabilityList.filter((d) => {
-    if (durabilityFilter === 'ALERT') return d.durability_status === 'EXPIRED' || d.durability_status === 'REMINDER';
-    if (durabilityFilter === 'HEALTHY') return d.durability_status === 'HEALTHY';
-    return true;
-  });
-
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
-            Pergantian Part &amp; Stok Suku Cadang
+          <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
+            Pergantian Part, Durability &amp; Stok Gudang
           </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Pelacakan S/N part lama → baru serta manajemen gudang suku cadang yang terhubung otomatis.
+          <p className="text-xs text-slate-500">
+            Reminder usia pakai part, riwayat S/N lama → baru, dan stok suku cadang terintegrasi (mode tabel cepat ber-halaman).
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => exportPartsReportPdf(replacements, inventory, 'Rekap Pergantian Part & Stok Gudang', settings)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            onClick={async () => {
+              const [reps, inv] = await Promise.all([
+                api.get<PaginatedResponse<PartReplacement>>('/parts/replacements/list?page=1&limit=200'),
+                api.get<PaginatedResponse<SparePart>>('/parts?page=1&limit=200'),
+              ]);
+              exportPartsReportPdf(reps.items, inv.items, 'Rekap Pergantian Part & Stok Gudang', settings);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <FileText className="h-4 w-4 text-rose-600" /> Export PDF
+            <FileText className="h-3.5 w-3.5 text-rose-600" /> PDF
           </button>
           <button
             type="button"
             onClick={() => downloadExcel('/reports/export/parts.xlsx')}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <FileSpreadsheet className="h-4 w-4 text-emerald-600" /> Export Excel
+            <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> Excel
           </button>
           {canEdit && (
             <>
               <button
                 type="button"
                 onClick={() => setRepModal(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
               >
-                <Cpu className="h-4 w-4" /> + Catat Ganti Part
+                <Cpu className="h-3.5 w-3.5" /> + Ganti Part
               </button>
               <button
                 type="button"
                 onClick={() => openSpModal()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#134074]"
               >
-                <Plus className="h-4 w-4" /> Tambah Stok Part
+                <Plus className="h-3.5 w-3.5" /> + Stok Part
               </button>
             </>
           )}
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white p-2 shadow-xs">
-        <div className="flex flex-wrap gap-1.5">
+      {/* Tabs + Search Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-white p-2.5 shadow-xs">
+        <div className="flex flex-wrap gap-1">
           <button
             type="button"
-            onClick={() => setTab('durability')}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            onClick={() => switchTab('durability')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
               tab === 'durability' ? 'bg-[#0B2545] text-white' : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            <Gauge className="h-4 w-4" />
-            Reminder Usia Pakai &amp; Durability ({durabilityList.length})
+            <Gauge className="h-3.5 w-3.5" />
+            Reminder Durability
             {durabilityAlertCount > 0 && (
-              <span className="ml-1 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
                 {durabilityAlertCount}
               </span>
             )}
           </button>
           <button
             type="button"
-            onClick={() => setTab('replacements')}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            onClick={() => switchTab('replacements')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
               tab === 'replacements' ? 'bg-[#0B2545] text-white' : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            <Cpu className="h-4 w-4" />
-            Riwayat Pergantian Part ({replacements.length})
+            <Cpu className="h-3.5 w-3.5" />
+            Riwayat Ganti Part
           </button>
           <button
             type="button"
-            onClick={() => setTab('inventory')}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+            onClick={() => switchTab('inventory')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
               tab === 'inventory' ? 'bg-[#0B2545] text-white' : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            <Package className="h-4 w-4" />
-            Stok Gudang Suku Cadang ({inventory.length})
+            <Package className="h-3.5 w-3.5" />
+            Stok Gudang
             {lowCount > 0 && (
-              <span className="ml-1 rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+              <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
                 {lowCount}
               </span>
             )}
           </button>
         </div>
 
-        {tab === 'durability' && (
-          <div className="flex gap-1.5 pr-1">
-            {[
-              { id: 'ALL', label: 'Semua' },
-              { id: 'ALERT', label: `Perlu Rawat / Ganti (${durabilityAlertCount})` },
-              { id: 'HEALTHY', label: 'Aman' },
-            ].map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setDurabilityFilter(f.id as any)}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
-                  durabilityFilter === f.id ? 'bg-amber-600 text-white' : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+        <div className="flex flex-wrap items-center gap-2">
+          {tab === 'durability' && (
+            <select
+              value={durabilityFilter}
+              onChange={(e) => {
+                setDurabilityFilter(e.target.value as any);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium"
+            >
+              <option value="ALL">Semua Status Usia</option>
+              <option value="ALERT">Perlu Rawat / Ganti ({durabilityAlertCount})</option>
+              <option value="HEALTHY">Aman</option>
+            </select>
+          )}
+          {tab === 'inventory' && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-rose-700">
+              <input
+                type="checkbox"
+                checked={lowOnly}
+                onChange={(e) => {
+                  setLowOnly(e.target.checked);
+                  setPage(1);
+                }}
+              />
+              Stok Menipis Saja
+            </label>
+          )}
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari part, merek, P/N, S/N, alat..."
+              className="w-56 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
           </div>
-        )}
-
-        {tab === 'inventory' && (
-          <label className="mr-2 flex cursor-pointer items-center gap-2 text-xs font-semibold text-rose-700">
-            <input type="checkbox" checked={lowOnly} onChange={(e) => setLowOnly(e.target.checked)} />
-            Tampilkan hanya stok menipis / kritis
-          </label>
-        )}
+        </div>
       </div>
 
-      {/* TAB 0: DURABILITY TRACKER & REMINDERS */}
+      {/* TAB 1: DURABILITY COMPACT TABLE */}
       {tab === 'durability' && (
-        <div className="space-y-4">
-          {filteredDurability.length === 0 ? (
-            <div className="rounded-2xl bg-white p-10 text-center text-xs text-slate-500 shadow-xs">
-              Belum ada part dengan pemantauan usia pakai sesuai filter ini.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {filteredDurability.map((r) => {
-                const isExpired = r.durability_status === 'EXPIRED';
-                const isReminder = r.durability_status === 'REMINDER';
-                return (
-                  <div
-                    key={r.id}
-                    className={`rounded-2xl border bg-white p-5 shadow-xs ${
-                      isExpired
-                        ? 'border-rose-300 ring-1 ring-rose-100'
-                        : isReminder
-                        ? 'border-amber-300 ring-1 ring-amber-100'
-                        : 'border-slate-200/80'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {r.equipment_category && <CategoryBadge category={r.equipment_category} />}
-                          <Link
-                            to={`/equipment/${r.equipment_id}`}
-                            className="font-mono text-xs font-bold text-[#0B2545] hover:text-sky-600 hover:underline"
+        <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[11px]">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase text-slate-500">
+                  <th className="px-3 py-2.5">Sisa Usia</th>
+                  <th className="px-3 py-2.5">Peralatan</th>
+                  <th className="px-3 py-2.5">Part &amp; Merek</th>
+                  <th className="px-3 py-2.5">Progress Usia Pakai</th>
+                  <th className="px-3 py-2.5">Catatan Durability</th>
+                  <th className="px-3 py-2.5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {loading ? (
+                  <tr><td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">Memuat data durability...</td></tr>
+                ) : durabilityList.length === 0 ? (
+                  <tr><td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">Tidak ada part sesuai filter.</td></tr>
+                ) : (
+                  durabilityList.map((r) => {
+                    const isExpired = r.durability_status === 'EXPIRED';
+                    const isReminder = r.durability_status === 'REMINDER';
+                    return (
+                      <tr key={r.id} className={isExpired ? 'bg-rose-50/35' : isReminder ? 'bg-amber-50/35' : 'hover:bg-slate-50'}>
+                        <td className="whitespace-nowrap px-3 py-2">
+                          <span
+                            className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-bold ${
+                              isExpired
+                                ? 'bg-rose-100 text-rose-700'
+                                : isReminder
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
                           >
-                            {r.equipment_code}
-                          </Link>
-                          {r.part_brand && (
-                            <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-800 ring-1 ring-sky-200">
-                              Merek: {r.part_brand}
-                            </span>
-                          )}
-                        </div>
-                        <h3 className="mt-1.5 text-sm font-bold text-slate-900">{r.part_name}</h3>
-                        <p className="text-[11px] text-slate-500">
-                          {r.equipment_name} • P/N: {r.part_number || '—'} • S/N: {r.new_serial_number || '—'}
-                        </p>
-                      </div>
-
-                      <span
-                        className={`shrink-0 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold ${
-                          isExpired
-                            ? 'bg-rose-100 text-rose-700'
-                            : isReminder
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-emerald-50 text-emerald-700'
-                        }`}
-                      >
-                        {isExpired
-                          ? `LEWAT ${Math.abs(r.days_remaining || 0)} HARI`
-                          : isReminder
-                          ? `SISA ${r.days_remaining} HARI`
-                          : `Sisa ${r.days_remaining} hari`}
-                      </span>
-                    </div>
-
-                    <div className="mt-3">
-                      <div className="mb-1 flex justify-between text-[11px] text-slate-600">
-                        <span>
-                          Dipasang: <strong>{formatDate(r.replacement_date)}</strong> • Usia rata-rata:{' '}
-                          <strong>{formatLifeDays(r.expected_life_days)}</strong>
-                        </span>
-                        <span className="font-mono font-bold">{r.usage_pct}%</span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div
-                          className={`h-full rounded-full ${
-                            isExpired ? 'bg-rose-500' : isReminder ? 'bg-amber-500' : 'bg-emerald-500'
-                          }`}
-                          style={{ width: `${Math.min(100, r.usage_pct || 0)}%` }}
-                        />
-                      </div>
-                      <div className="mt-1 flex justify-between text-[10px] text-slate-400">
-                        <span>Terpakai {r.days_used} hari</span>
-                        <span>
-                          Reminder H-{r.reminder_before_days || 30} • Target Rawat/Ganti: {formatDate(r.next_service_due)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {r.durability_notes && (
-                      <div className="mt-3 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-slate-700 ring-1 ring-amber-200/70">
-                        <strong className="text-amber-900">Catatan Durability:</strong> {r.durability_notes}
-                      </div>
-                    )}
-
-                    <div className="mt-3.5 flex items-center justify-between border-t border-slate-100 pt-3">
-                      <Link
-                        to={`/equipment/${r.equipment_id}`}
-                        className="text-xs font-semibold text-sky-700 hover:underline"
-                      >
-                        Buka Kartu Alat →
-                      </Link>
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => openPreventiveReplace(r)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700"
-                        >
-                          <Cpu className="h-3.5 w-3.5" /> Ganti / Rawat Preventif
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* TAB 1: REPLACEMENTS */}
-      {tab === 'replacements' && (
-        <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
-                  <th className="px-4 py-3">Tanggal</th>
-                  <th className="px-4 py-3">Peralatan</th>
-                  <th className="px-4 py-3">Suku Cadang / P/N</th>
-                  <th className="px-4 py-3">Qty</th>
-                  <th className="px-4 py-3">S/N Lama → Baru</th>
-                  <th className="px-4 py-3">Alasan &amp; Disposisi</th>
-                  <th className="px-4 py-3">Teknisi</th>
-                  {isAdmin && <th className="px-4 py-3 text-right">Aksi</th>}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {replacements.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-50/70">
-                    <td className="whitespace-nowrap px-4 py-3 font-mono">{formatDate(r.replacement_date)}</td>
-                    <td className="px-4 py-3">
-                      <Link to={`/equipment/${r.equipment_id}`} className="font-mono font-bold text-sky-700 hover:underline">
-                        {r.equipment_code}
-                      </Link>
-                      <p className="max-w-[180px] truncate text-[11px] text-slate-500">{r.equipment_name}</p>
-                    </td>
-                    <td className="px-4 py-3">
-                      <p className="font-bold text-slate-800">{r.part_name}</p>
-                      <p className="font-mono text-[11px] text-slate-500">P/N: {r.part_number || '—'}</p>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3 font-mono font-bold">
-                      {r.quantity} {r.unit}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px]">
-                      <p className="text-slate-500">Lama: {r.old_serial_number || '—'}</p>
-                      <p className="font-semibold text-emerald-700">Baru: {r.new_serial_number || '—'}</p>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                        {REASON_LABELS[r.reason] || r.reason}
-                      </span>
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        {DISPOSITION_LABELS[r.old_part_disposition] || r.old_part_disposition}
-                      </p>
-                    </td>
-                    <td className="px-4 py-3">
-                      <p className="font-medium text-slate-800">{r.technician_name}</p>
-                      {r.notes && <p className="max-w-[180px] truncate text-[11px] text-slate-500">{r.notes}</p>}
-                    </td>
-                    {isAdmin && (
-                      <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            if (!confirm('Hapus catatan pergantian part ini?')) return;
-                            await api.delete(`/parts/replacements/${r.id}`);
-                            loadAll();
-                          }}
-                          className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 2: INVENTORY */}
-      {tab === 'inventory' && (
-        <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
-                  <th className="px-4 py-3">Kode &amp; Nama Part</th>
-                  <th className="px-4 py-3">Part Number / Merk</th>
-                  <th className="px-4 py-3">Durability / Usia Pakai</th>
-                  <th className="px-4 py-3">Lokasi Gudang</th>
-                  <th className="px-4 py-3 text-center">Stok / Min</th>
-                  <th className="px-4 py-3">Harga Satuan</th>
-                  <th className="px-4 py-3 text-right">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {inventory.map((sp) => {
-                  const isLow = sp.stock_qty <= sp.min_stock;
-                  return (
-                    <tr key={sp.id} className={isLow ? 'bg-rose-50/35' : 'hover:bg-slate-50/60'}>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
-                          <CategoryBadge category={sp.category} />
-                          <span className="font-mono font-bold text-[#0B2545]">{sp.part_code}</span>
-                        </div>
-                        <p className="mt-1 font-bold text-slate-800">{sp.name}</p>
-                        {sp.compatible_equipment && (
-                          <p className="text-[11px] text-slate-500">{sp.compatible_equipment}</p>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <p className="font-mono text-slate-700">{sp.part_number}</p>
-                        <p className="text-[11px] font-semibold text-sky-700">{sp.brand || '—'}</p>
-                      </td>
-                      <td className="max-w-[240px] px-4 py-3">
-                        {(sp.expected_life_days || 0) > 0 ? (
-                          <>
-                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-800 ring-1 ring-amber-200">
-                              <Gauge className="h-3 w-3" /> {formatLifeDays(sp.expected_life_days)}
-                            </span>
-                            <p className="mt-0.5 text-[10px] text-slate-500">
-                              Reminder H-{sp.reminder_before_days || 30}
-                            </p>
-                            {sp.durability_notes && (
-                              <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-600">{sp.durability_notes}</p>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-slate-400">Belum diatur</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">{sp.storage_location || '—'}</td>
-                      <td className="px-4 py-3 text-center">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-xs font-bold ${
-                            isLow
-                              ? 'bg-rose-100 text-rose-700 ring-1 ring-rose-300'
-                              : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                          }`}
-                        >
-                          {isLow && <AlertTriangle className="h-3 w-3" />}
-                          {sp.stock_qty} {sp.unit}
-                        </span>
-                        <p className="mt-0.5 text-[10px] text-slate-400">Min: {sp.min_stock}</p>
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-700">
-                        {formatCurrency(sp.unit_price)}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
+                            {isExpired ? `LEWAT ${Math.abs(r.days_remaining || 0)}h` : `Sisa ${r.days_remaining}h`}
+                          </span>
+                          <p className="mt-0.5 font-mono text-[10px] text-slate-400">
+                            Target: {formatDate(r.next_service_due)}
+                          </p>
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="flex items-center gap-1.5">
+                            {r.equipment_category && <CategoryBadge category={r.equipment_category} />}
+                            <Link to={`/equipment/${r.equipment_id}`} className="font-mono text-xs font-bold text-[#0B2545] hover:underline">
+                              {r.equipment_code}
+                            </Link>
+                          </div>
+                          <p className="max-w-[160px] truncate text-[10px] text-slate-500">{r.equipment_name}</p>
+                        </td>
+                        <td className="max-w-[210px] px-3 py-2">
+                          <p className="truncate text-xs font-bold text-slate-900">{r.part_name}</p>
+                          <p className="truncate text-[10px] text-sky-700">
+                            {r.part_brand ? `Merek: ${r.part_brand}` : '—'} • P/N: {r.part_number || '—'}
+                          </p>
+                        </td>
+                        <td className="w-44 px-3 py-2">
+                          <div className="mb-1 flex justify-between font-mono text-[10px] text-slate-600">
+                            <span>{r.days_used}/{r.expected_life_days}h</span>
+                            <span className="font-bold">{r.usage_pct}%</span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                            <div
+                              className={`h-full rounded-full ${isExpired ? 'bg-rose-500' : isReminder ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                              style={{ width: `${Math.min(100, r.usage_pct || 0)}%` }}
+                            />
+                          </div>
+                          <p className="mt-0.5 text-[10px] text-slate-400">
+                            Pasang: {formatDate(r.replacement_date)} ({formatLifeDays(r.expected_life_days)})
+                          </p>
+                        </td>
+                        <td className="max-w-[240px] px-3 py-2">
+                          <p className="line-clamp-2 text-[11px] text-slate-600" title={r.durability_notes}>
+                            {r.durability_notes || '—'}
+                          </p>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
                           {canEdit && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setStockModal(sp);
-                                setStockForm({ movement_type: 'IN', quantity: '1', notes: '' });
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
+                              onClick={() => openPreventiveReplace(r)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-indigo-700"
                             >
-                              <ArrowUpDown className="h-3 w-3" /> Stok
+                              <Cpu className="h-3 w-3" /> Rawat/Ganti
                             </button>
                           )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            page={page}
+            limit={limit}
+            total={total}
+            totalPages={totalPages}
+            onPageChange={setPage}
+            onLimitChange={(n) => {
+              setLimit(n);
+              setPage(1);
+            }}
+            label="part terpantau"
+          />
+        </div>
+      )}
+
+      {/* TAB 2: REPLACEMENTS */}
+      {tab === 'replacements' && (
+        <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[11px]">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase text-slate-500">
+                  <th className="px-3 py-2.5">Tanggal</th>
+                  <th className="px-3 py-2.5">Peralatan</th>
+                  <th className="px-3 py-2.5">Suku Cadang / Merek / P/N</th>
+                  <th className="px-3 py-2.5">Qty</th>
+                  <th className="px-3 py-2.5">S/N Lama → Baru</th>
+                  <th className="px-3 py-2.5">Alasan &amp; Disposisi</th>
+                  <th className="px-3 py-2.5">Teknisi</th>
+                  {isAdmin && <th className="px-3 py-2.5 text-right">Aksi</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {loading ? (
+                  <tr><td colSpan={isAdmin ? 8 : 7} className="px-4 py-8 text-center text-xs text-slate-500">Memuat riwayat ganti part...</td></tr>
+                ) : replacements.length === 0 ? (
+                  <tr><td colSpan={isAdmin ? 8 : 7} className="px-4 py-8 text-center text-xs text-slate-500">Belum ada data pergantian part.</td></tr>
+                ) : (
+                  replacements.map((r) => (
+                    <tr key={r.id} className="hover:bg-slate-50/70">
+                      <td className="whitespace-nowrap px-3 py-2 font-mono">{formatDate(r.replacement_date)}</td>
+                      <td className="px-3 py-2">
+                        <Link to={`/equipment/${r.equipment_id}`} className="font-mono text-xs font-bold text-sky-700 hover:underline">
+                          {r.equipment_code}
+                        </Link>
+                        <p className="max-w-[160px] truncate text-[10px] text-slate-500">{r.equipment_name}</p>
+                      </td>
+                      <td className="max-w-[220px] px-3 py-2">
+                        <p className="truncate font-bold text-slate-800">{r.part_name}</p>
+                        <p className="truncate font-mono text-[10px] text-slate-500">
+                          {r.part_brand ? `${r.part_brand} • ` : ''}P/N: {r.part_number || '—'}
+                        </p>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono font-bold">
+                        {r.quantity} {r.unit}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[10px]">
+                        <p className="text-slate-500">L: {r.old_serial_number || '—'}</p>
+                        <p className="font-semibold text-emerald-700">B: {r.new_serial_number || '—'}</p>
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                          {REASON_LABELS[r.reason] || r.reason}
+                        </span>
+                        <p className="mt-0.5 text-[10px] text-slate-500">
+                          {DISPOSITION_LABELS[r.old_part_disposition] || r.old_part_disposition}
+                        </p>
+                      </td>
+                      <td className="max-w-[140px] truncate px-3 py-2 font-medium text-slate-800">{r.technician_name}</td>
+                      {isAdmin && (
+                        <td className="px-3 py-2 text-right">
                           <button
                             type="button"
-                            onClick={() => openMovements(sp)}
-                            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-                            title="Riwayat Mutasi Stok"
+                            onClick={async () => {
+                              if (!confirm('Hapus catatan pergantian part ini?')) return;
+                              await api.delete(`/parts/replacements/${r.id}`);
+                              loadActiveTab();
+                            }}
+                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                           >
-                            <History className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={() => openSpModal(sp)}
-                              className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-                              title="Edit"
-                            >
-                              <Edit2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
+                        </td>
+                      )}
                     </tr>
-                  );
-                })}
+                  ))
+                )}
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={page}
+            limit={limit}
+            total={total}
+            totalPages={totalPages}
+            onPageChange={setPage}
+            onLimitChange={(n) => {
+              setLimit(n);
+              setPage(1);
+            }}
+            label="riwayat ganti part"
+          />
+        </div>
+      )}
+
+      {/* TAB 3: INVENTORY */}
+      {tab === 'inventory' && (
+        <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[11px]">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase text-slate-500">
+                  <th className="px-3 py-2.5">Kode &amp; Nama Part</th>
+                  <th className="px-3 py-2.5">P/N &amp; Merek</th>
+                  <th className="px-3 py-2.5">Durability / Usia Pakai</th>
+                  <th className="px-3 py-2.5">Lokasi Gudang</th>
+                  <th className="px-3 py-2.5 text-center">Stok / Min</th>
+                  <th className="px-3 py-2.5">Harga</th>
+                  <th className="px-3 py-2.5 text-right">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {loading ? (
+                  <tr><td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">Memuat stok gudang...</td></tr>
+                ) : inventory.length === 0 ? (
+                  <tr><td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">Tidak ada suku cadang sesuai filter.</td></tr>
+                ) : (
+                  inventory.map((sp) => {
+                    const isLow = sp.stock_qty <= sp.min_stock;
+                    return (
+                      <tr key={sp.id} className={isLow ? 'bg-rose-50/35' : 'hover:bg-slate-50/60'}>
+                        <td className="px-3 py-2">
+                          <div className="flex items-center gap-1.5">
+                            <CategoryBadge category={sp.category} />
+                            <span className="font-mono text-xs font-bold text-[#0B2545]">{sp.part_code}</span>
+                          </div>
+                          <p className="mt-0.5 max-w-[220px] truncate text-xs font-bold text-slate-800">{sp.name}</p>
+                        </td>
+                        <td className="px-3 py-2">
+                          <p className="font-mono text-slate-700">{sp.part_number}</p>
+                          <p className="text-[10px] font-semibold text-sky-700">{sp.brand || '—'}</p>
+                        </td>
+                        <td className="max-w-[220px] px-3 py-2">
+                          {(sp.expected_life_days || 0) > 0 ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-amber-200">
+                                <Gauge className="h-2.5 w-2.5" /> {formatLifeDays(sp.expected_life_days)}
+                              </span>
+                              {sp.durability_notes && (
+                                <p className="mt-0.5 line-clamp-1 text-[10px] text-slate-500" title={sp.durability_notes}>
+                                  {sp.durability_notes}
+                                </p>
+                              )}
+                            </>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">{sp.storage_location || '—'}</td>
+                        <td className="px-3 py-2 text-center">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[11px] font-bold ${
+                              isLow ? 'bg-rose-100 text-rose-700' : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {isLow && <AlertTriangle className="h-3 w-3" />}
+                            {sp.stock_qty} {sp.unit}
+                          </span>
+                          <p className="text-[10px] text-slate-400">Min: {sp.min_stock}</p>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-slate-700">
+                          {formatCurrency(sp.unit_price)}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setStockModal(sp);
+                                  setStockForm({ movement_type: 'IN', quantity: '1', notes: '' });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-1 text-[10px] font-bold text-sky-700 hover:bg-sky-100"
+                              >
+                                <ArrowUpDown className="h-3 w-3" /> Stok
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => openMovements(sp)}
+                              className="rounded p-1 text-slate-500 hover:bg-slate-100"
+                              title="Riwayat Mutasi"
+                            >
+                              <History className="h-3.5 w-3.5" />
+                            </button>
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => openSpModal(sp)}
+                                className="rounded p-1 text-slate-500 hover:bg-slate-100"
+                                title="Edit"
+                              >
+                                <Edit2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            page={page}
+            limit={limit}
+            total={total}
+            totalPages={totalPages}
+            onPageChange={setPage}
+            onLimitChange={(n) => {
+              setLimit(n);
+              setPage(1);
+            }}
+            label="suku cadang"
+          />
         </div>
       )}
 
@@ -695,25 +805,17 @@ export function PartsPage() {
         open={repModal}
         onClose={() => setRepModal(false)}
         title="Catat Pergantian Part / Modul"
-        subtitle="Stok gudang akan berkurang otomatis jika memilih part dari inventaris."
+        subtitle="Cari alat cepat, pilih stok gudang untuk pengurangan otomatis, dan atur reminder durability."
       >
         <form onSubmit={handleSaveReplacement} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Peralatan *</label>
-              <select
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Cari &amp; Pilih Peralatan *</label>
+              <EquipmentPicker
                 required
                 value={repForm.equipment_id}
-                onChange={(e) => setRepForm({ ...repForm, equipment_id: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-              >
-                <option value="">— Pilih Peralatan —</option>
-                {equipmentList.map((eq) => (
-                  <option key={eq.id} value={eq.id}>
-                    [{eq.code}] {eq.name}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setRepForm({ ...repForm, equipment_id: val })}
+              />
             </div>
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs font-semibold text-slate-700">Pilih dari Stok Gudang (Opsional)</label>
@@ -721,7 +823,7 @@ export function PartsPage() {
                 value={repForm.spare_part_id}
                 onChange={(e) => {
                   const sid = e.target.value;
-                  const found = inventory.find((x) => String(x.id) === sid);
+                  const found = modalSpareParts.find((x) => String(x.id) === sid);
                   setRepForm((f) => ({
                     ...f,
                     spare_part_id: sid,
@@ -738,7 +840,7 @@ export function PartsPage() {
                 className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
               >
                 <option value="">— Input Manual —</option>
-                {inventory.map((sp) => (
+                {modalSpareParts.map((sp) => (
                   <option key={sp.id} value={sp.id}>
                     [{sp.part_code}] {sp.name} ({sp.brand || '-'}) — Stok: {sp.stock_qty} {sp.unit}
                   </option>
@@ -802,6 +904,15 @@ export function PartsPage() {
               </div>
             </div>
             <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi *</label>
+              <input
+                required
+                value={repForm.technician_name}
+                onChange={(e) => setRepForm({ ...repForm, technician_name: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">S/N Part Lama</label>
               <input
                 value={repForm.old_serial_number}
@@ -844,23 +955,6 @@ export function PartsPage() {
                 <option value="SCRAP">Scrap / Afkir</option>
               </select>
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi *</label>
-              <input
-                required
-                value={repForm.technician_name}
-                onChange={(e) => setRepForm({ ...repForm, technician_name: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Catatan</label>
-              <input
-                value={repForm.notes}
-                onChange={(e) => setRepForm({ ...repForm, notes: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
-            </div>
 
             <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 sm:col-span-2">
               <p className="mb-2 text-xs font-bold text-amber-900">
@@ -900,12 +994,11 @@ export function PartsPage() {
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Catatan Ketahanan / Durability Part &amp; Merek</label>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Catatan Ketahanan / Durability</label>
                   <textarea
                     rows={2}
                     value={repForm.durability_notes}
                     onChange={(e) => setRepForm({ ...repForm, durability_notes: e.target.value })}
-                    placeholder="Contoh: Part ini dengan merek X rata-rata usia pakai 1 tahun; jadwalkan perawatan/penggantian preventif 30 hari sebelum 1 tahun."
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
                   />
                 </div>
@@ -933,39 +1026,19 @@ export function PartsPage() {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Part *</label>
-              <input
-                required
-                value={spForm.part_code}
-                onChange={(e) => setSpForm({ ...spForm, part_code: e.target.value })}
-                placeholder="SP-COM-003"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-              />
+              <input required value={spForm.part_code} onChange={(e) => setSpForm({ ...spForm, part_code: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Part Number (P/N) *</label>
-              <input
-                required
-                value={spForm.part_number}
-                onChange={(e) => setSpForm({ ...spForm, part_number: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-              />
+              <input required value={spForm.part_number} onChange={(e) => setSpForm({ ...spForm, part_number: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
             </div>
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Suku Cadang *</label>
-              <input
-                required
-                value={spForm.name}
-                onChange={(e) => setSpForm({ ...spForm, name: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+              <input required value={spForm.name} onChange={(e) => setSpForm({ ...spForm, name: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kategori</label>
-              <select
-                value={spForm.category}
-                onChange={(e) => setSpForm({ ...spForm, category: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-              >
+              <select value={spForm.category} onChange={(e) => setSpForm({ ...spForm, category: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
                 <option value="COM">COM</option>
                 <option value="NAV">NAV</option>
                 <option value="SUR">SUR</option>
@@ -976,93 +1049,43 @@ export function PartsPage() {
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Merk</label>
-              <input
-                value={spForm.brand}
-                onChange={(e) => setSpForm({ ...spForm, brand: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+              <input value={spForm.brand} onChange={(e) => setSpForm({ ...spForm, brand: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kompatibel Alat</label>
-              <input
-                value={spForm.compatible_equipment}
-                onChange={(e) => setSpForm({ ...spForm, compatible_equipment: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+              <input value={spForm.compatible_equipment} onChange={(e) => setSpForm({ ...spForm, compatible_equipment: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Lokasi Penyimpanan</label>
-              <input
-                value={spForm.storage_location}
-                onChange={(e) => setSpForm({ ...spForm, storage_location: e.target.value })}
-                placeholder="Gudang CNS - Rak A1"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+              <input value={spForm.storage_location} onChange={(e) => setSpForm({ ...spForm, storage_location: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
             </div>
             {!editingSp && (
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">Stok Awal</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={spForm.stock_qty}
-                  onChange={(e) => setSpForm({ ...spForm, stock_qty: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-                />
+                <input type="number" min="0" value={spForm.stock_qty} onChange={(e) => setSpForm({ ...spForm, stock_qty: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
               </div>
             )}
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Stok Minimum (Alert)</label>
-              <input
-                type="number"
-                min="0"
-                value={spForm.min_stock}
-                onChange={(e) => setSpForm({ ...spForm, min_stock: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-              />
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Stok Minimum</label>
+              <input type="number" min="0" value={spForm.min_stock} onChange={(e) => setSpForm({ ...spForm, min_stock: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Satuan</label>
-              <input
-                value={spForm.unit}
-                onChange={(e) => setSpForm({ ...spForm, unit: e.target.value })}
-                placeholder="Unit / Modul / Set / Pcs"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-              />
+              <input value={spForm.unit} onChange={(e) => setSpForm({ ...spForm, unit: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Harga Satuan (Rp)</label>
-              <input
-                type="number"
-                min="0"
-                value={spForm.unit_price}
-                onChange={(e) => setSpForm({ ...spForm, unit_price: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-              />
+              <input type="number" min="0" value={spForm.unit_price} onChange={(e) => setSpForm({ ...spForm, unit_price: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
             </div>
-
             <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 sm:col-span-2">
-              <p className="mb-2 text-xs font-bold text-amber-900">
-                Benchmark Durability &amp; Reminder Default untuk Part &amp; Merek Ini
-              </p>
+              <p className="mb-2 text-xs font-bold text-amber-900">Benchmark Durability &amp; Reminder Default</p>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-slate-700">Rata-rata Usia Pakai (Hari)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={spForm.expected_life_days}
-                    onChange={(e) => setSpForm({ ...spForm, expected_life_days: e.target.value })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
-                  />
+                  <input type="number" min="0" value={spForm.expected_life_days} onChange={(e) => setSpForm({ ...spForm, expected_life_days: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs" />
                   <div className="mt-1.5 flex flex-wrap gap-1">
                     {DURABILITY_PRESETS.slice(1, 6).map((p) => (
-                      <button
-                        key={p.days}
-                        type="button"
-                        onClick={() => setSpForm({ ...spForm, expected_life_days: String(p.days) })}
-                        className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-amber-100"
-                      >
+                      <button key={p.days} type="button" onClick={() => setSpForm({ ...spForm, expected_life_days: String(p.days) })} className="rounded bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-amber-100">
                         {p.label.split(' (')[0]}
                       </button>
                     ))}
@@ -1070,34 +1093,18 @@ export function PartsPage() {
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-slate-700">Ingatkan Sebelum Habis (Hari)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={spForm.reminder_before_days}
-                    onChange={(e) => setSpForm({ ...spForm, reminder_before_days: e.target.value })}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
-                  />
+                  <input type="number" min="1" value={spForm.reminder_before_days} onChange={(e) => setSpForm({ ...spForm, reminder_before_days: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs" />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Catatan Ketahanan / Durability</label>
-                  <textarea
-                    rows={2}
-                    value={spForm.durability_notes}
-                    onChange={(e) => setSpForm({ ...spForm, durability_notes: e.target.value })}
-                    placeholder="Contoh: Rata-rata usia pakai 1 tahun pada operasi 24/7; lakukan pemeriksaan & penggantian preventif 30 hari sebelum genap 1 tahun."
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
-                  />
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Catatan Durability</label>
+                  <textarea rows={2} value={spForm.durability_notes} onChange={(e) => setSpForm({ ...spForm, durability_notes: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs" />
                 </div>
               </div>
             </div>
           </div>
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
-            <button type="button" onClick={() => setSpModal(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
-              Batal
-            </button>
-            <button type="submit" disabled={saving} className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white">
-              {saving ? 'Menyimpan...' : 'Simpan Suku Cadang'}
-            </button>
+            <button type="button" onClick={() => setSpModal(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">Batal</button>
+            <button type="submit" disabled={saving} className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white">Simpan Suku Cadang</button>
           </div>
         </form>
       </Modal>
@@ -1113,11 +1120,7 @@ export function PartsPage() {
         <form onSubmit={handleStockAdjust} className="space-y-4">
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">Jenis Transaksi</label>
-            <select
-              value={stockForm.movement_type}
-              onChange={(e) => setStockForm({ ...stockForm, movement_type: e.target.value })}
-              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-            >
+            <select value={stockForm.movement_type} onChange={(e) => setStockForm({ ...stockForm, movement_type: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
               <option value="IN">Stok Masuk (Pengadaan / Terima Gudang)</option>
               <option value="OUT">Stok Keluar Manual</option>
               <option value="ADJUST">Opname / Set Jumlah Stok Aktual</option>
@@ -1125,31 +1128,15 @@ export function PartsPage() {
           </div>
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">Jumlah</label>
-            <input
-              required
-              type="number"
-              min="1"
-              value={stockForm.quantity}
-              onChange={(e) => setStockForm({ ...stockForm, quantity: e.target.value })}
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
-            />
+            <input required type="number" min="1" value={stockForm.quantity} onChange={(e) => setStockForm({ ...stockForm, quantity: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
           </div>
           <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">Keterangan / No. Dokumen</label>
-            <input
-              value={stockForm.notes}
-              onChange={(e) => setStockForm({ ...stockForm, notes: e.target.value })}
-              placeholder="Contoh: Pengadaan Triwulan II / Stock Opname"
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-            />
+            <label className="mb-1 block text-xs font-semibold text-slate-700">Keterangan</label>
+            <input value={stockForm.notes} onChange={(e) => setStockForm({ ...stockForm, notes: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs" />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setStockModal(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
-              Batal
-            </button>
-            <button type="submit" disabled={saving} className="rounded-xl bg-sky-600 px-5 py-2 text-xs font-bold text-white">
-              Simpan Perubahan Stok
-            </button>
+            <button type="button" onClick={() => setStockModal(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">Batal</button>
+            <button type="submit" disabled={saving} className="rounded-xl bg-sky-600 px-5 py-2 text-xs font-bold text-white">Simpan</button>
           </div>
         </form>
       </Modal>
@@ -1168,15 +1155,7 @@ export function PartsPage() {
             historyModal?.rows.map((mv) => (
               <div key={mv.id} className="flex items-center justify-between rounded-xl border border-slate-200 p-3 text-xs">
                 <div>
-                  <span
-                    className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
-                      mv.movement_type === 'IN'
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : mv.movement_type === 'OUT'
-                        ? 'bg-rose-50 text-rose-700'
-                        : 'bg-amber-50 text-amber-700'
-                    }`}
-                  >
+                  <span className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${mv.movement_type === 'IN' ? 'bg-emerald-50 text-emerald-700' : mv.movement_type === 'OUT' ? 'bg-rose-50 text-rose-700' : 'bg-amber-50 text-amber-700'}`}>
                     {mv.movement_type} ({mv.quantity})
                   </span>
                   <p className="mt-1 font-medium text-slate-800">{mv.notes || mv.reference_type}</p>

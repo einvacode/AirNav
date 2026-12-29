@@ -12,39 +12,89 @@ import {
   STATUS_META,
 } from './constants';
 
-function drawHeader(doc: jsPDF, title: string, subtitle: string, settings?: AppSettings) {
+async function loadLogoDataUrl(logoFilename?: string): Promise<string | null> {
+  if (!logoFilename) return null;
+  try {
+    const res = await fetch(`/uploads/${logoFilename}`);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(blob);
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const maxSide = 240;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        URL.revokeObjectURL(url);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.onerror = (e) => {
+        URL.revokeObjectURL(url);
+        reject(e);
+      };
+      img.src = url;
+    });
+  } catch {
+    return null;
+  }
+}
+
+function drawHeader(
+  doc: jsPDF,
+  title: string,
+  subtitle: string,
+  settings?: AppSettings,
+  logoDataUrl?: string | null
+) {
   const pageWidth = doc.internal.pageSize.getWidth();
 
   // Navy header bar
   doc.setFillColor(11, 37, 69);
-  doc.rect(0, 0, pageWidth, 28, 'F');
+  doc.rect(0, 0, pageWidth, 30, 'F');
   // Sky accent stripe
   doc.setFillColor(14, 165, 233);
-  doc.rect(0, 28, pageWidth, 1.5, 'F');
+  doc.rect(0, 30, pageWidth, 1.5, 'F');
+
+  let textX = 14;
+  if (logoDataUrl) {
+    try {
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(12, 4.5, 21, 21, 2, 2, 'F');
+      doc.addImage(logoDataUrl, 'PNG', 13.5, 6, 18, 18);
+      textX = 37;
+    } catch {}
+  }
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13);
-  doc.text(settings?.org_name || 'PERUM LPPNPI (AIRNAV INDONESIA)', 14, 11);
+  doc.setFontSize(12.5);
+  doc.text(settings?.org_name || 'PERUM LPPNPI (AIRNAV INDONESIA)', textX, 11);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8);
   doc.setTextColor(186, 230, 253);
-  doc.text(
-    `${settings?.branch_name || 'Divisi Teknik CNS-ATM'} ${settings?.branch_code ? `(${settings.branch_code})` : ''}`,
-    14,
-    17
-  );
+  const subLine = [
+    settings?.branch_name || 'Divisi Teknik CNS-ATM',
+    settings?.branch_code ? `(${settings.branch_code})` : '',
+    settings?.company_phone ? `• ${settings.company_phone}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  doc.text(subLine, textX, 16.5);
 
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text(title, 14, 24);
+  doc.setFontSize(10);
+  doc.text(title, textX, 24.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(226, 232, 240);
-  doc.text(subtitle, pageWidth - 14, 17, { align: 'right' });
+  doc.text(subtitle, pageWidth - 14, 16.5, { align: 'right' });
   doc.text(`Dicetak: ${formatDateTime(new Date().toISOString())}`, pageWidth - 14, 23, { align: 'right' });
 
   doc.setTextColor(15, 23, 42);
@@ -63,15 +113,17 @@ function addFooters(doc: jsPDF) {
   }
 }
 
-export function exportEquipmentCardPdf(detail: EquipmentDetailResponse, settings?: AppSettings) {
+export async function exportEquipmentCardPdf(detail: EquipmentDetailResponse, settings?: AppSettings) {
   const { equipment: eq, maintenance, replacements, summary } = detail;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const logoDataUrl = await loadLogoDataUrl(settings?.company_logo);
 
   drawHeader(
     doc,
     'KARTU RIWAYAT PERALATAN (EQUIPMENT HISTORY CARD)',
     `Kode Alat: ${eq.code}`,
-    settings
+    settings,
+    logoDataUrl
   );
 
   // Section 1: Equipment Identity & Lifecycle
@@ -181,13 +233,14 @@ export function exportEquipmentCardPdf(detail: EquipmentDetailResponse, settings
   doc.save(`Kartu-Riwayat-${eq.code}.pdf`);
 }
 
-export function exportMaintenanceReportPdf(
+export async function exportMaintenanceReportPdf(
   logs: MaintenanceLog[],
   filterSubtitle: string,
   settings?: AppSettings
 ) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-  drawHeader(doc, 'LAPORAN RIWAYAT PEMELIHARAAN PERALATAN CNS-ATM', filterSubtitle, settings);
+  const logoDataUrl = await loadLogoDataUrl(settings?.company_logo);
+  drawHeader(doc, 'LAPORAN RIWAYAT PEMELIHARAAN PERALATAN CNS-ATM', filterSubtitle, settings, logoDataUrl);
 
   autoTable(doc, {
     startY: 36,
@@ -212,14 +265,15 @@ export function exportMaintenanceReportPdf(
   doc.save(`Laporan-Pemeliharaan-AirNav-${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
-export function exportPartsReportPdf(
+export async function exportPartsReportPdf(
   replacements: PartReplacement[],
   inventory: SparePart[],
   filterSubtitle: string,
   settings?: AppSettings
 ) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-  drawHeader(doc, 'LAPORAN PERGANTIAN PART & STOK SUKU CADANG', filterSubtitle, settings);
+  const logoDataUrl = await loadLogoDataUrl(settings?.company_logo);
+  drawHeader(doc, 'LAPORAN PERGANTIAN PART & STOK SUKU CADANG', filterSubtitle, settings, logoDataUrl);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
@@ -247,7 +301,7 @@ export function exportPartsReportPdf(
 
   if (inventory.length > 0) {
     doc.addPage();
-    drawHeader(doc, 'POSISI STOK SUKU CADANG GUDANG CNS-ATM', `Total Item: ${inventory.length}`, settings);
+    drawHeader(doc, 'POSISI STOK SUKU CADANG GUDANG CNS-ATM', `Total Item: ${inventory.length}`, settings, logoDataUrl);
     autoTable(doc, {
       startY: 36,
       theme: 'striped',

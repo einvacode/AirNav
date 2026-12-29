@@ -3,7 +3,7 @@ import { Radar, ShieldCheck, Lock, User as UserIcon, ArrowRight } from 'lucide-r
 import { useAuth } from '../context/AuthContext';
 
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, settings } = useAuth();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('admin123');
   const [error, setError] = useState('');
@@ -39,13 +39,28 @@ export function LoginPage() {
               'radial-gradient(circle at 20% 20%, #38bdf8 0%, transparent 45%), radial-gradient(circle at 80% 75%, #0284c7 0%, transparent 45%)',
           }}
         />
-        <div className="relative z-10 flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/20 ring-1 ring-sky-400/40">
-            <Radar className="h-7 w-7 text-sky-300" />
-          </div>
+        <div className="relative z-10 flex items-center gap-3.5">
+          {settings.company_logo ? (
+            <div className="flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl bg-white p-1.5 shadow-lg">
+              <img
+                src={`/uploads/${settings.company_logo}`}
+                alt="Logo Perusahaan"
+                className="h-full w-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/20 ring-1 ring-sky-400/40">
+              <Radar className="h-7 w-7 text-sky-300" />
+            </div>
+          )}
           <div>
-            <h1 className="text-xl font-extrabold tracking-tight">SIPAL AirNav</h1>
-            <p className="text-xs text-sky-200/80">Perum LPPNPI — Divisi Teknik CNS-ATM</p>
+            <h1 className="text-xl font-extrabold tracking-tight">
+              {settings.org_name || 'SIPAL AirNav'}
+            </h1>
+            <p className="text-xs text-sky-200/85">
+              {settings.branch_name || 'Perum LPPNPI — Divisi Teknik CNS-ATM'}
+              {settings.branch_code ? ` (${settings.branch_code})` : ''}
+            </p>
           </div>
         </div>
 
@@ -58,10 +73,15 @@ export function LoginPage() {
             Riwayat Lengkap Peralatan dari Pengadaan hingga Penggantian Part.
           </h2>
           <p className="text-sm leading-relaxed text-slate-300">
-            Pantau seluruh peralatan Komunikasi (COM), Navigasi (NAV), Surveillance (SUR), Otomasi (ATM), dan Fasilitas
-            Penunjang (SUP) secara terpusat: tanggal beli, instalasi &amp; commissioning, pemeliharaan berkala, pergantian
-            suku cadang, QR Code aset, hingga laporan audit PDF &amp; Excel.
+            {settings.company_profile ||
+              'Pantau seluruh peralatan Komunikasi (COM), Navigasi (NAV), Surveillance (SUR), Otomasi (ATM), dan Fasilitas Penunjang (SUP) secara terpusat: tanggal beli, instalasi & commissioning, pemeliharaan berkala, pergantian suku cadang, QR Code aset, hingga laporan audit PDF & Excel.'}
           </p>
+          {settings.company_address && (
+            <p className="text-xs text-sky-200/75">
+              {settings.company_address}
+              {settings.company_phone ? ` • Telp: ${settings.company_phone}` : ''}
+            </p>
+          )}
 
           <div className="grid grid-cols-3 gap-3 pt-2">
             {[
@@ -86,12 +106,18 @@ export function LoginPage() {
       <div className="flex w-full items-center justify-center bg-[#f4f7fb] p-6 lg:w-[480px]">
         <div className="w-full max-w-md rounded-2xl bg-white p-8 shadow-xl shadow-slate-900/5 ring-1 ring-slate-200">
           <div className="mb-6 flex items-center gap-3 lg:hidden">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0B2545] text-sky-300">
-              <Radar className="h-6 w-6" />
-            </div>
+            {settings.company_logo ? (
+              <div className="flex h-11 w-11 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white p-1">
+                <img src={`/uploads/${settings.company_logo}`} alt="Logo" className="h-full w-full object-contain" />
+              </div>
+            ) : (
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0B2545] text-sky-300">
+                <Radar className="h-6 w-6" />
+              </div>
+            )}
             <div>
-              <h1 className="text-lg font-extrabold text-slate-900">SIPAL AirNav</h1>
-              <p className="text-xs text-slate-500">Pemeliharaan Peralatan CNS-ATM</p>
+              <h1 className="text-lg font-extrabold text-slate-900">{settings.org_name || 'SIPAL AirNav'}</h1>
+              <p className="text-xs text-slate-500">{settings.branch_name || 'Pemeliharaan Peralatan CNS-ATM'}</p>
             </div>
           </div>
 

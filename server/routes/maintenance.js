@@ -11,9 +11,9 @@ function addDaysStr(dateStr, days) {
   return d.toISOString().slice(0, 10);
 }
 
-// GET /api/maintenance
+// GET /api/maintenance (Supports fast server-side pagination)
 router.get('/', requireAuth, (req, res) => {
-  const { search = '', type = '', category = '', equipment_id = '', date_from = '', date_to = '' } = req.query;
+  const { search = '', type = '', category = '', equipment_id = '', date_from = '', date_to = '', page, limit } = req.query;
   const conditions = [];
   const params = [];
 
@@ -44,22 +44,68 @@ router.get('/', requireAuth, (req, res) => {
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db.prepare(`
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
+
+  const total = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM maintenance_logs m
+    JOIN equipment e ON e.id = m.equipment_id
+    ${where}
+  `).get(...params).c;
+
+  const baseSelect = `
     SELECT
       m.*,
       e.code AS equipment_code,
       e.name AS equipment_name,
       e.category AS equipment_category,
-      e.location AS equipment_location,
-      (SELECT COUNT(*) FROM part_replacements r WHERE r.maintenance_id = m.id) AS parts_replaced_count,
-      (SELECT COUNT(*) FROM attachments a WHERE a.maintenance_id = m.id) AS attachments_count
+      e.location AS equipment_location
     FROM maintenance_logs m
     JOIN equipment e ON e.id = m.equipment_id
     ${where}
     ORDER BY m.start_date DESC, m.id DESC
-  `).all(...params);
+  `;
 
-  res.json(rows);
+  const rows = isPaginated
+    ? db.prepare(`${baseSelect} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSelect).all(...params);
+
+  // Batch-load replaced parts ONLY for the visible rows
+  const partsByMaint = new Map();
+  if (rows.length > 0) {
+    const ids = rows.map((r) => r.id);
+    const placeholders = ids.map(() => '?').join(',');
+    const reps = db.prepare(`
+      SELECT id, maintenance_id, part_name, part_brand, part_number, quantity, unit,
+             old_serial_number, new_serial_number, reason, old_part_disposition
+      FROM part_replacements
+      WHERE maintenance_id IN (${placeholders})
+      ORDER BY id ASC
+    `).all(...ids);
+    for (const rp of reps) {
+      if (!partsByMaint.has(rp.maintenance_id)) partsByMaint.set(rp.maintenance_id, []);
+      partsByMaint.get(rp.maintenance_id).push(rp);
+    }
+  }
+
+  const enriched = rows.map((r) => {
+    const rpList = partsByMaint.get(r.id) || [];
+    return { ...r, replaced_parts: rpList, parts_replaced_count: rpList.length };
+  });
+
+  if (isPaginated) {
+    return res.json({
+      items: enriched,
+      total,
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
+  }
+  res.json(enriched);
 });
 
 // POST /api/maintenance

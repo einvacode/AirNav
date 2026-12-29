@@ -5,9 +5,9 @@ import { calcNextServiceDue, enrichDurability } from '../durability.js';
 
 const router = express.Router();
 
-// GET /api/parts (Spare part inventory)
+// GET /api/parts (Spare part inventory with optional server-side pagination)
 router.get('/', requireAuth, (req, res) => {
-  const { search = '', category = '', low_stock = '' } = req.query;
+  const { search = '', category = '', low_stock = '', page, limit } = req.query;
   const conditions = [];
   const params = [];
 
@@ -25,15 +25,34 @@ router.get('/', requireAuth, (req, res) => {
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db.prepare(`
-    SELECT
-      sp.*,
-      (SELECT COUNT(*) FROM part_replacements r WHERE r.spare_part_id = sp.id) AS usage_count
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
+
+  const total = db.prepare(`SELECT COUNT(*) AS c FROM spare_parts sp ${where}`).get(...params).c;
+  const lowTotal = db.prepare('SELECT COUNT(*) AS c FROM spare_parts WHERE stock_qty <= min_stock').get().c;
+
+  const baseSql = `
+    SELECT sp.*
     FROM spare_parts sp
     ${where}
     ORDER BY (CASE WHEN stock_qty <= min_stock THEN 0 ELSE 1 END), sp.category ASC, sp.part_code ASC
-  `).all(...params);
+  `;
+  const rows = isPaginated
+    ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSql).all(...params);
 
+  if (isPaginated) {
+    return res.json({
+      items: rows,
+      total,
+      low_total: lowTotal,
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
+  }
   res.json(rows);
 });
 
@@ -185,16 +204,16 @@ router.delete('/:id', requireAuth, requireRole('admin'), (req, res) => {
 
 // ================= PART REPLACEMENTS =================
 
-// GET /api/parts/replacements/list
+// GET /api/parts/replacements/list (Supports server-side pagination)
 router.get('/replacements/list', requireAuth, (req, res) => {
-  const { search = '', equipment_id = '', reason = '', date_from = '', date_to = '' } = req.query;
+  const { search = '', equipment_id = '', reason = '', date_from = '', date_to = '', page, limit } = req.query;
   const conditions = [];
   const params = [];
 
   if (search) {
-    conditions.push('(r.part_name LIKE ? OR r.part_number LIKE ? OR r.old_serial_number LIKE ? OR r.new_serial_number LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
+    conditions.push('(r.part_name LIKE ? OR r.part_brand LIKE ? OR r.part_number LIKE ? OR r.old_serial_number LIKE ? OR r.new_serial_number LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
     const q = `%${search}%`;
-    params.push(q, q, q, q, q, q);
+    params.push(q, q, q, q, q, q, q);
   }
   if (equipment_id) {
     conditions.push('r.equipment_id = ?');
@@ -214,7 +233,19 @@ router.get('/replacements/list', requireAuth, (req, res) => {
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const rows = db.prepare(`
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
+
+  const total = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM part_replacements r
+    JOIN equipment e ON e.id = r.equipment_id
+    ${where}
+  `).get(...params).c;
+
+  const baseSql = `
     SELECT
       r.*,
       e.code AS equipment_code,
@@ -228,23 +259,67 @@ router.get('/replacements/list', requireAuth, (req, res) => {
     LEFT JOIN maintenance_logs m ON m.id = r.maintenance_id
     ${where}
     ORDER BY r.replacement_date DESC, r.id DESC
-  `).all(...params).map(enrichDurability);
+  `;
 
+  const rows = (isPaginated
+    ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSql).all(...params)
+  ).map(enrichDurability);
+
+  if (isPaginated) {
+    return res.json({
+      items: rows,
+      total,
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
+  }
   res.json(rows);
 });
 
-// GET /api/parts/durability/reminders
+// GET /api/parts/durability/reminders (SQL-filtered + paginated for thousands of tracked parts)
 router.get('/durability/reminders', requireAuth, (req, res) => {
-  const { status = 'ALL', equipment_id = '' } = req.query;
-  const conditions = ['r.is_active_installed = 1', 'r.expected_life_days > 0'];
+  const { status = 'ALL', equipment_id = '', search = '', page, limit } = req.query;
+  const conditions = ['r.is_active_installed = 1', 'r.expected_life_days > 0', 'r.next_service_due IS NOT NULL'];
   const params = [];
 
   if (equipment_id) {
     conditions.push('r.equipment_id = ?');
     params.push(Number(equipment_id));
   }
+  if (search) {
+    conditions.push('(r.part_name LIKE ? OR r.part_brand LIKE ? OR r.part_number LIKE ? OR e.code LIKE ? OR e.name LIKE ?)');
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q);
+  }
+  if (status === 'ALERT') {
+    conditions.push("date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')");
+  } else if (status === 'HEALTHY') {
+    conditions.push("date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') > date('now', 'localtime')");
+  }
 
-  let rows = db.prepare(`
+  const where = `WHERE ${conditions.join(' AND ')}`;
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
+
+  const total = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM part_replacements r
+    JOIN equipment e ON e.id = r.equipment_id
+    ${where}
+  `).get(...params).c;
+
+  const alertTotal = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM part_replacements r
+    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
+      AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
+  `).get().c;
+
+  const baseSql = `
     SELECT
       r.*,
       e.code AS equipment_code,
@@ -255,19 +330,25 @@ router.get('/durability/reminders', requireAuth, (req, res) => {
     FROM part_replacements r
     JOIN equipment e ON e.id = r.equipment_id
     LEFT JOIN spare_parts sp ON sp.id = r.spare_part_id
-    WHERE ${conditions.join(' AND ')}
+    ${where}
     ORDER BY r.next_service_due ASC
-  `).all(...params).map(enrichDurability);
+  `;
 
-  if (status && status !== 'ALL') {
-    if (status === 'ALERT') {
-      rows = rows.filter((r) => r.durability_status === 'EXPIRED' || r.durability_status === 'REMINDER');
-    } else {
-      rows = rows.filter((r) => r.durability_status === status);
-    }
+  const rows = (isPaginated
+    ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSql).all(...params)
+  ).map(enrichDurability);
+
+  if (isPaginated) {
+    return res.json({
+      items: rows,
+      total,
+      alert_total: alertTotal,
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
   }
-
-  rows.sort((a, b) => (a.days_remaining ?? 99999) - (b.days_remaining ?? 99999));
   res.json(rows);
 });
 

@@ -1,19 +1,37 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CalendarClock, CheckCircle2, Gauge, Play, Plus, AlertTriangle, Clock, Trash2 } from 'lucide-react';
+import { CalendarClock, Gauge, Play, Plus, AlertTriangle, Clock, Trash2, Search } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { Equipment, FrequencyType, PartReplacement, PmSchedule } from '../types';
+import type { FrequencyType, PaginatedResponse, PartReplacement, PmSchedule, SparePart } from '../types';
 import { CategoryBadge } from '../components/Badges';
 import { formatDate, formatLifeDays, FREQ_LABELS } from '../lib/constants';
 import { Modal } from '../components/Modal';
+import { Pagination } from '../components/Pagination';
+import { EquipmentPicker } from '../components/EquipmentPicker';
+import {
+  MultiPartReplacementInput,
+  serializePartDrafts,
+  type InlinePartDraft,
+} from '../components/MultiPartReplacementInput';
 
 export function SchedulesPage() {
   const { canEdit, isAdmin, user } = useAuth();
   const [schedules, setSchedules] = useState<PmSchedule[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
+  const [totalPages, setTotalPages] = useState(1);
+  const [counts, setCounts] = useState({ all: 0, overdue: 0, due_soon: 0, on_track: 0 });
+
   const [durabilityAlerts, setDurabilityAlerts] = useState<PartReplacement[]>([]);
-  const [equipmentList, setEquipmentList] = useState<Equipment[]>([]);
+  const [spareParts, setSpareParts] = useState<SparePart[]>([]);
+  const [execInlineParts, setExecInlineParts] = useState<InlinePartDraft[]>([]);
+
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [category, setCategory] = useState('ALL');
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -42,23 +60,48 @@ export function SchedulesPage() {
     notes: '',
   });
 
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
   const load = () => {
     setLoading(true);
-    const qs = statusFilter !== 'ALL' ? `?status=${statusFilter}` : '';
+    const qs = new URLSearchParams({ page: String(page), limit: String(limit) });
+    if (statusFilter !== 'ALL') qs.set('status', statusFilter);
+    if (category !== 'ALL') qs.set('category', category);
+    if (debouncedSearch) qs.set('search', debouncedSearch);
+
     api
-      .get<PmSchedule[]>(`/schedules${qs}`)
-      .then(setSchedules)
+      .get<PaginatedResponse<PmSchedule>>(`/schedules?${qs.toString()}`)
+      .then((res) => {
+        setSchedules(res.items);
+        setTotal(res.total);
+        setTotalPages(res.total_pages);
+        if (res.counts) setCounts(res.counts);
+      })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [statusFilter]);
+  }, [page, limit, statusFilter, category, debouncedSearch]);
 
   useEffect(() => {
-    api.get<Equipment[]>('/equipment').then(setEquipmentList).catch(() => {});
-    api.get<PartReplacement[]>('/parts/durability/reminders?status=ALERT').then(setDurabilityAlerts).catch(() => {});
+    api
+      .get<PaginatedResponse<PartReplacement>>('/parts/durability/reminders?status=ALERT&page=1&limit=4')
+      .then((r) => setDurabilityAlerts(r.items))
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (execSchedule) {
+      api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
+    }
+  }, [execSchedule]);
 
   useEffect(() => {
     if (user?.full_name) {
@@ -82,7 +125,7 @@ export function SchedulesPage() {
         notes: form.notes,
       });
       setCreateOpen(false);
-      setForm((f) => ({ ...f, title: '', checklistText: '', notes: '' }));
+      setForm((f) => ({ ...f, equipment_id: '', title: '', checklistText: '', notes: '' }));
       load();
     } finally {
       setSaving(false);
@@ -91,6 +134,7 @@ export function SchedulesPage() {
 
   const openExec = (s: PmSchedule) => {
     setExecSchedule(s);
+    setExecInlineParts([]);
     setExecForm({
       done_date: new Date().toISOString().slice(0, 10),
       actions_taken: s.checklist.length > 0 ? `Checklist dilaksanakan:\n- ${s.checklist.join('\n- ')}` : 'Pemeliharaan berkala dilaksanakan sesuai SOP.',
@@ -111,67 +155,66 @@ export function SchedulesPage() {
       await api.post(`/schedules/${execSchedule.id}/complete`, {
         ...execForm,
         downtime_minutes: Number(execForm.downtime_minutes) || 0,
+        part_replacements: serializePartDrafts(execInlineParts),
       });
       setExecSchedule(null);
+      setExecInlineParts([]);
       load();
     } finally {
       setSaving(false);
     }
   };
 
-  const overdueCount = schedules.filter((s) => s.due_status === 'OVERDUE').length;
-  const dueSoonCount = schedules.filter((s) => s.due_status === 'DUE_SOON').length;
-
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+          <h1 className="text-xl font-extrabold tracking-tight text-slate-900">
             Jadwal Pemeliharaan Berkala (Preventive Maintenance)
           </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Pengingat otomatis jadwal Harian, Mingguan, Bulanan, Triwulanan, hingga Tahunan beserta checklist pekerjaan.
+          <p className="text-xs text-slate-500">
+            Tampilan tabel ringkas ber-halaman untuk memantau ratusan hingga ribuan jadwal PM secara cepat.
           </p>
         </div>
         {canEdit && (
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#134074]"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
           >
-            <Plus className="h-4 w-4" /> Buat Jadwal PM
+            <Plus className="h-3.5 w-3.5" /> Buat Jadwal PM
           </button>
         )}
       </div>
 
       {/* Proactive Part Durability Banner */}
       {durabilityAlerts.length > 0 && (
-        <div className="rounded-2xl border border-amber-300 bg-amber-50/70 p-4 shadow-xs">
+        <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
               <Gauge className="h-4 w-4 text-amber-700" />
-              {durabilityAlerts.length} Part Terpasang Mendekati Batas Usia Pakai (Rawat/Ganti Preventif Sebelum Rusak)
+              Part Mendekati Batas Usia Pakai (Rawat/Ganti Preventif Sebelum Rusak)
             </div>
             <Link to="/parts" className="text-xs font-bold text-sky-700 hover:underline">
-              Kelola di Tracker Durability →
+              Lihat Semua di Tracker Durability →
             </Link>
           </div>
-          <div className="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2">
-            {durabilityAlerts.slice(0, 4).map((pa) => (
+          <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+            {durabilityAlerts.map((pa) => (
               <Link
                 key={pa.id}
                 to={`/equipment/${pa.equipment_id}`}
-                className="flex items-center justify-between gap-2 rounded-xl bg-white px-3.5 py-2.5 text-xs ring-1 ring-amber-200 hover:bg-amber-50/40"
+                className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-xs ring-1 ring-amber-200 hover:bg-amber-50/40"
               >
                 <div className="min-w-0">
                   <p className="truncate font-bold text-slate-800">
                     {pa.equipment_code} • {pa.part_name} {pa.part_brand ? `(${pa.part_brand})` : ''}
                   </p>
-                  <p className="truncate text-[11px] text-slate-500">
+                  <p className="truncate text-[10px] text-slate-500">
                     Usia rata-rata: {formatLifeDays(pa.expected_life_days)} • Target: {formatDate(pa.next_service_due)}
                   </p>
                 </div>
-                <span className="shrink-0 rounded-md bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-bold text-amber-800">
+                <span className="shrink-0 rounded bg-amber-100 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-800">
                   {pa.durability_status === 'EXPIRED' ? `Lewat ${Math.abs(pa.days_remaining || 0)}h` : `Sisa ${pa.days_remaining}h`}
                 </span>
               </Link>
@@ -180,153 +223,200 @@ export function SchedulesPage() {
         </div>
       )}
 
-      {/* Filter Pills */}
-      <div className="flex flex-wrap gap-2 rounded-2xl border border-slate-200/80 bg-white p-3 shadow-xs">
-        {[
-          { id: 'ALL', label: `Semua Jadwal (${schedules.length})` },
-          { id: 'OVERDUE', label: `Terlambat (${overdueCount})` },
-          { id: 'DUE_SOON', label: `Jatuh Tempo ≤ 7 Hari (${dueSoonCount})` },
-          { id: 'ON_TRACK', label: 'Terjadwal Aman' },
-        ].map((f) => (
-          <button
-            key={f.id}
-            type="button"
-            onClick={() => setStatusFilter(f.id)}
-            className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
-              statusFilter === f.id ? 'bg-[#0B2545] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
+      {/* Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-white p-3 shadow-xs">
+        <div className="flex flex-wrap gap-1">
+          {[
+            { id: 'ALL', label: `Semua (${counts.all})` },
+            { id: 'OVERDUE', label: `Terlambat (${counts.overdue})` },
+            { id: 'DUE_SOON', label: `≤ 7 Hari (${counts.due_soon})` },
+            { id: 'ON_TRACK', label: `Aman (${counts.on_track})` },
+          ].map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => {
+                setStatusFilter(f.id);
+                setPage(1);
+              }}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition ${
+                statusFilter === f.id ? 'bg-[#0B2545] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium"
           >
-            {f.label}
-          </button>
-        ))}
+            <option value="ALL">Semua Kategori</option>
+            <option value="COM">COM</option>
+            <option value="NAV">NAV</option>
+            <option value="SUR">SUR</option>
+            <option value="ATM">ATM</option>
+            <option value="SUP">SUP</option>
+          </select>
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari alat, judul PM, PIC..."
+              className="w-52 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
+            />
+          </div>
+        </div>
       </div>
 
-      {/* Schedule Cards */}
-      {loading ? (
-        <div className="rounded-2xl bg-white p-10 text-center text-xs text-slate-500">Memuat jadwal PM...</div>
-      ) : schedules.length === 0 ? (
-        <div className="rounded-2xl bg-white p-10 text-center text-xs text-slate-500">Tidak ada jadwal sesuai filter.</div>
-      ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {schedules.map((s) => {
-            const isOverdue = s.due_status === 'OVERDUE';
-            const isSoon = s.due_status === 'DUE_SOON';
-            return (
-              <div
-                key={s.id}
-                className={`rounded-2xl border bg-white p-5 shadow-xs ${
-                  isOverdue ? 'border-rose-300 ring-1 ring-rose-100' : isSoon ? 'border-amber-300 ring-1 ring-amber-100' : 'border-slate-200/80'
-                }`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {s.equipment_category && <CategoryBadge category={s.equipment_category} />}
-                      <Link
-                        to={`/equipment/${s.equipment_id}`}
-                        className="font-mono text-xs font-bold text-[#0B2545] hover:text-sky-600 hover:underline"
-                      >
-                        {s.equipment_code}
-                      </Link>
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">
-                        {FREQ_LABELS[s.frequency_type] || `${s.interval_days} Hari`}
-                      </span>
-                    </div>
-                    <h3 className="mt-1.5 text-sm font-bold text-slate-900">{s.title}</h3>
-                    <p className="text-[11px] text-slate-500">{s.equipment_name} • {s.equipment_location}</p>
-                  </div>
-
-                  <span
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold ${
-                      isOverdue
-                        ? 'bg-rose-100 text-rose-700'
-                        : isSoon
-                        ? 'bg-amber-100 text-amber-800'
-                        : 'bg-emerald-50 text-emerald-700'
-                    }`}
-                  >
-                    {isOverdue ? <AlertTriangle className="h-3.5 w-3.5" /> : <Clock className="h-3.5 w-3.5" />}
-                    {formatDate(s.next_due_date)}
-                  </span>
-                </div>
-
-                {s.checklist.length > 0 && (
-                  <div className="mt-3 rounded-xl bg-slate-50 p-3">
-                    <p className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                      Checklist Pekerjaan
-                    </p>
-                    <ul className="space-y-1 text-xs text-slate-700">
-                      {s.checklist.map((item, idx) => (
-                        <li key={idx} className="flex items-start gap-1.5">
-                          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                          <span>{item}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
-                  <div className="text-[11px] text-slate-500">
-                    <span>Terakhir: <strong>{formatDate(s.last_done_date)}</strong></span>
-                    <span className="mx-1.5">•</span>
-                    <span>PIC: <strong>{s.assigned_to || '-'}</strong></span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {canEdit && (
-                      <button
-                        type="button"
-                        onClick={() => openExec(s)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
-                      >
-                        <Play className="h-3.5 w-3.5" /> Kerjakan &amp; Catat Log
-                      </button>
-                    )}
-                    {isAdmin && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!confirm('Hapus jadwal PM ini?')) return;
-                          await api.delete(`/schedules/${s.id}`);
-                          load();
-                        }}
-                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+      {/* Compact Schedules Table */}
+      <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-[11px]">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <th className="px-3 py-2.5">Jatuh Tempo</th>
+                <th className="px-3 py-2.5">Peralatan</th>
+                <th className="px-3 py-2.5">Jadwal &amp; Checklist</th>
+                <th className="px-3 py-2.5">Frekuensi</th>
+                <th className="px-3 py-2.5">Terakhir / PIC</th>
+                <th className="px-3 py-2.5 text-right">Aksi</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {loading ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">Memuat jadwal PM...</td>
+                </tr>
+              ) : schedules.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">Tidak ada jadwal sesuai filter.</td>
+                </tr>
+              ) : (
+                schedules.map((s) => {
+                  const isOverdue = s.due_status === 'OVERDUE';
+                  const isSoon = s.due_status === 'DUE_SOON';
+                  return (
+                    <tr
+                      key={s.id}
+                      className={isOverdue ? 'bg-rose-50/35 hover:bg-rose-50/60' : isSoon ? 'bg-amber-50/30 hover:bg-amber-50/50' : 'hover:bg-slate-50'}
+                    >
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold ${
+                            isOverdue
+                              ? 'bg-rose-100 text-rose-700'
+                              : isSoon
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {isOverdue ? <AlertTriangle className="h-3 w-3" /> : <Clock className="h-3 w-3" />}
+                          {formatDate(s.next_due_date)}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-1.5">
+                          {s.equipment_category && <CategoryBadge category={s.equipment_category} />}
+                          <Link
+                            to={`/equipment/${s.equipment_id}`}
+                            className="font-mono text-xs font-bold text-[#0B2545] hover:text-sky-600 hover:underline"
+                          >
+                            {s.equipment_code}
+                          </Link>
+                        </div>
+                        <p className="max-w-[180px] truncate text-[10px] text-slate-500">{s.equipment_location}</p>
+                      </td>
+                      <td className="max-w-[300px] px-3 py-2.5">
+                        <p className="truncate text-xs font-bold text-slate-900" title={s.title}>
+                          {s.title}
+                        </p>
+                        {s.checklist.length > 0 && (
+                          <p className="truncate text-[10px] text-slate-500">
+                            {s.checklist.length} checklist: {s.checklist[0]}
+                          </p>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5">
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                          {FREQ_LABELS[s.frequency_type] || `${s.interval_days} Hari`}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-[10px] text-slate-600">
+                        <p className="font-mono">{formatDate(s.last_done_date)}</p>
+                        <p className="truncate text-slate-500">{s.assigned_to || '—'}</p>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => openExec(s)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                            >
+                              <Play className="h-3 w-3" /> Kerjakan
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!confirm('Hapus jadwal PM ini?')) return;
+                                await api.delete(`/schedules/${s.id}`);
+                                load();
+                              }}
+                              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
+
+        <Pagination
+          page={page}
+          limit={limit}
+          total={total}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          onLimitChange={(n) => {
+            setLimit(n);
+            setPage(1);
+          }}
+          label="jadwal PM"
+        />
+      </div>
 
       {/* Create Schedule Modal */}
       <Modal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         title="Buat Jadwal Pemeliharaan Berkala (PM)"
-        subtitle="Sistem akan mengingatkan otomatis ketika mendekati atau melewati jatuh tempo."
+        subtitle="Cari alat dengan cepat dan atur interval pengingat otomatis."
       >
         <form onSubmit={handleCreate} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-semibold text-slate-700">Peralatan *</label>
-              <select
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Cari &amp; Pilih Peralatan *</label>
+              <EquipmentPicker
                 required
                 value={form.equipment_id}
-                onChange={(e) => setForm({ ...form, equipment_id: e.target.value })}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-              >
-                <option value="">— Pilih Peralatan —</option>
-                {equipmentList.map((eq) => (
-                  <option key={eq.id} value={eq.id}>
-                    [{eq.code}] {eq.name}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setForm({ ...form, equipment_id: val })}
+              />
             </div>
             <div className="sm:col-span-2">
               <label className="mb-1 block text-xs font-semibold text-slate-700">Judul Jadwal *</label>
@@ -354,7 +444,17 @@ export function SchedulesPage() {
                 <option value="CUSTOM">Kustom (Hari)</option>
               </select>
             </div>
-            {form.frequency_type === 'CUSTOM' ? (
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Jatuh Tempo Berikutnya *</label>
+              <input
+                required
+                type="date"
+                value={form.next_due_date}
+                onChange={(e) => setForm({ ...form, next_due_date: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+            {form.frequency_type === 'CUSTOM' && (
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">Interval (Hari) *</label>
                 <input
@@ -365,31 +465,8 @@ export function SchedulesPage() {
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
                 />
               </div>
-            ) : (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Jatuh Tempo Berikutnya *</label>
-                <input
-                  required
-                  type="date"
-                  value={form.next_due_date}
-                  onChange={(e) => setForm({ ...form, next_due_date: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-                />
-              </div>
             )}
-            {form.frequency_type === 'CUSTOM' && (
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Jatuh Tempo Berikutnya *</label>
-                <input
-                  required
-                  type="date"
-                  value={form.next_due_date}
-                  onChange={(e) => setForm({ ...form, next_due_date: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-                />
-              </div>
-            )}
-            <div className="sm:col-span-2">
+            <div className={form.frequency_type === 'CUSTOM' ? '' : 'sm:col-span-2'}>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Teknisi Penanggung Jawab (PIC)</label>
               <input
                 value={form.assigned_to}
@@ -425,6 +502,7 @@ export function SchedulesPage() {
         onClose={() => setExecSchedule(null)}
         title={`Eksekusi PM — ${execSchedule?.equipment_code}`}
         subtitle={`${execSchedule?.title} (Otomatis mencatat log pemeliharaan & menggeser jadwal berikutnya)`}
+        size="xl"
       >
         <form onSubmit={handleComplete} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -488,6 +566,14 @@ export function SchedulesPage() {
               />
             </div>
           </div>
+
+          <MultiPartReplacementInput
+            items={execInlineParts}
+            onChange={setExecInlineParts}
+            spareParts={spareParts}
+            defaultReason="PREVENTIVE"
+          />
+
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <button type="button" onClick={() => setExecSchedule(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
               Batal

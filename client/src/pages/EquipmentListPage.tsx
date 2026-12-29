@@ -1,52 +1,63 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import {
-  Plus,
-  Search,
-  Download,
-  QrCode,
-  Eye,
-  Edit2,
-  Trash2,
-  Wrench,
-  Cpu,
-} from 'lucide-react';
+import { Plus, Search, Download, QrCode, Eye, Edit2, Trash2, Wrench, Cpu } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { Equipment } from '../types';
+import type { Equipment, PaginatedResponse } from '../types';
 import { CategoryBadge, StatusBadge } from '../components/Badges';
 import { calcAgeString, formatDate } from '../lib/constants';
 import { EquipmentFormModal } from '../components/EquipmentFormModal';
+import { Pagination } from '../components/Pagination';
 
 export function EquipmentListPage() {
   const { canEdit, isAdmin } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const [items, setItems] = useState<Equipment[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
+  const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
+
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [category, setCategory] = useState(searchParams.get('category') || 'ALL');
   const [status, setStatus] = useState('ALL');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Equipment | null>(null);
 
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [search]);
+
   const load = () => {
     setLoading(true);
-    const qs = new URLSearchParams();
-    if (search.trim()) qs.set('search', search.trim());
+    const qs = new URLSearchParams({ page: String(page), limit: String(limit) });
+    if (debouncedSearch) qs.set('search', debouncedSearch);
     if (category !== 'ALL') qs.set('category', category);
     if (status !== 'ALL') qs.set('status', status);
+
     api
-      .get<Equipment[]>(`/equipment?${qs.toString()}`)
-      .then(setItems)
+      .get<PaginatedResponse<Equipment>>(`/equipment?${qs.toString()}`)
+      .then((res) => {
+        setItems(res.items);
+        setTotal(res.total);
+        setTotalPages(res.total_pages);
+      })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [category, status]);
+  }, [page, limit, debouncedSearch, category, status]);
 
   const handleCategoryChange = (val: string) => {
     setCategory(val);
+    setPage(1);
     if (val === 'ALL') searchParams.delete('category');
     else searchParams.set('category', val);
     setSearchParams(searchParams);
@@ -59,32 +70,33 @@ export function EquipmentListPage() {
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
+    <div className="space-y-4">
+      {/* Compact Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
-            Master Peralatan CNS-ATM
-          </h1>
-          <p className="mt-0.5 text-sm text-slate-500">
-            Inventaris lengkap alat beserta tanggal pembelian, pemasangan, status kesiapan, dan kartu riwayat.
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-xl font-extrabold tracking-tight text-slate-900">Master Peralatan CNS-ATM</h1>
+            <span className="rounded-full bg-sky-100 px-2.5 py-0.5 font-mono text-xs font-bold text-sky-800">
+              {total.toLocaleString('id-ID')} Alat
+            </span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Mode tabel ringkas ber-halaman — siap menampung ribuan peralatan tetap ringan &amp; cepat.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => downloadExcel('/reports/export/equipment.xlsx', { category, status })}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <Download className="h-4 w-4 text-emerald-600" />
-            Export Excel
+            <Download className="h-3.5 w-3.5 text-emerald-600" /> Excel
           </button>
           <Link
             to="/qr-labels"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <QrCode className="h-4 w-4 text-sky-600" />
-            Cetak Label QR
+            <QrCode className="h-3.5 w-3.5 text-sky-600" /> Label QR
           </Link>
           {canEdit && (
             <button
@@ -93,35 +105,32 @@ export function EquipmentListPage() {
                 setEditing(null);
                 setModalOpen(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#134074]"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#134074]"
             >
-              <Plus className="h-4 w-4" />
-              Tambah Peralatan
+              <Plus className="h-3.5 w-3.5" /> Tambah Alat
             </button>
           )}
         </div>
       </div>
 
-      {/* Category Filter Pills + Search */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap gap-1.5">
+      {/* Compact Filter Bar */}
+      <div className="rounded-xl border border-slate-200/80 bg-white p-3 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap gap-1">
             {[
               { id: 'ALL', label: 'Semua' },
-              { id: 'COM', label: 'COM (Komunikasi)' },
-              { id: 'NAV', label: 'NAV (Navigasi)' },
-              { id: 'SUR', label: 'SUR (Surveillance)' },
-              { id: 'ATM', label: 'ATM (Otomasi)' },
-              { id: 'SUP', label: 'SUP (Penunjang)' },
+              { id: 'COM', label: 'COM' },
+              { id: 'NAV', label: 'NAV' },
+              { id: 'SUR', label: 'SUR' },
+              { id: 'ATM', label: 'ATM' },
+              { id: 'SUP', label: 'SUP' },
             ].map((c) => (
               <button
                 key={c.id}
                 type="button"
                 onClick={() => handleCategoryChange(c.id)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  category === c.id
-                    ? 'bg-[#0B2545] text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                  category === c.id ? 'bg-[#0B2545] text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                 }`}
               >
                 {c.label}
@@ -132,8 +141,11 @@ export function EquipmentListPage() {
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={status}
-              onChange={(e) => setStatus(e.target.value)}
-              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none"
+              onChange={(e) => {
+                setStatus(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-sky-500 focus:outline-none"
             >
               <option value="ALL">Semua Status</option>
               <option value="NORMAL">Normal / Serviceable</option>
@@ -143,66 +155,52 @@ export function EquipmentListPage() {
               <option value="DECOMMISSIONED">Tidak Aktif</option>
             </select>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                load();
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Cari kode, nama, S/N, lokasi..."
-                  className="w-56 rounded-xl border border-slate-200 bg-slate-50 py-2 pr-3 pl-8 text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
-                />
-              </div>
-              <button
-                type="submit"
-                className="rounded-xl bg-slate-800 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-900"
-              >
-                Cari
-              </button>
-            </form>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari cepat kode, nama, S/N, lokasi..."
+                className="w-60 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
+              />
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Equipment Table */}
-      <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-xs">
+      {/* High-Density Compact Table */}
+      <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+          <table className="w-full text-left text-[11px]">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                <th className="px-4 py-3">Kode &amp; Nama Alat</th>
-                <th className="px-4 py-3">Merk / S/N</th>
-                <th className="px-4 py-3">Lokasi</th>
-                <th className="px-4 py-3">Tgl Beli / Pasang</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-center">Riwayat</th>
-                <th className="px-4 py-3 text-right">Aksi</th>
+              <tr className="border-b border-slate-200 bg-slate-50/90 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <th className="px-3 py-2.5">Kode &amp; Nama Alat</th>
+                <th className="px-3 py-2.5">Merk / Model / S/N</th>
+                <th className="px-3 py-2.5">Lokasi</th>
+                <th className="px-3 py-2.5">Beli / Pasang</th>
+                <th className="px-3 py-2.5">Status &amp; PM</th>
+                <th className="px-3 py-2.5 text-center">Log</th>
+                <th className="px-3 py-2.5 text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">
                     Memuat data peralatan...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-8 text-center text-xs text-slate-500">
                     Tidak ada peralatan sesuai filter yang dipilih.
                   </td>
                 </tr>
               ) : (
                 items.map((eq) => (
-                  <tr key={eq.id} className="transition hover:bg-sky-50/30">
-                    <td className="px-4 py-3.5">
-                      <div className="flex items-center gap-2">
+                  <tr key={eq.id} className="transition hover:bg-sky-50/40">
+                    <td className="px-3 py-2">
+                      <div className="flex items-center gap-1.5">
                         <CategoryBadge category={eq.category} />
                         <Link
                           to={`/equipment/${eq.id}`}
@@ -213,70 +211,64 @@ export function EquipmentListPage() {
                       </div>
                       <Link
                         to={`/equipment/${eq.id}`}
-                        className="mt-1 block font-semibold text-slate-800 hover:text-sky-700"
+                        className="mt-0.5 block max-w-[260px] truncate text-xs font-semibold text-slate-800 hover:text-sky-700"
+                        title={eq.name}
                       >
                         {eq.name}
                       </Link>
-                      {eq.frequency && (
-                        <p className="mt-0.5 font-mono text-[10px] text-slate-500">{eq.frequency}</p>
-                      )}
                     </td>
-                    <td className="px-4 py-3.5">
-                      <p className="font-medium text-slate-800">{eq.brand || '—'}</p>
-                      <p className="text-[11px] text-slate-500">{eq.model || '—'}</p>
-                      {eq.serial_number && (
-                        <p className="mt-0.5 font-mono text-[10px] text-slate-400">S/N: {eq.serial_number}</p>
-                      )}
-                    </td>
-                    <td className="max-w-[200px] px-4 py-3.5">
-                      <p className="font-medium text-slate-700">{eq.location}</p>
-                      <p className="text-[11px] text-slate-400">{eq.unit_branch}</p>
-                    </td>
-                    <td className="whitespace-nowrap px-4 py-3.5">
-                      <p className="text-[11px] text-slate-600">
-                        <span className="text-slate-400">Beli:</span> {formatDate(eq.purchase_date)}
+                    <td className="max-w-[200px] px-3 py-2">
+                      <p className="truncate font-medium text-slate-800">
+                        {eq.brand || '—'} {eq.model ? `• ${eq.model}` : ''}
                       </p>
-                      <p className="text-[11px] text-slate-600">
-                        <span className="text-slate-400">Pasang:</span> {formatDate(eq.install_date)}
-                      </p>
-                      <p className="mt-0.5 text-[10px] font-medium text-sky-700">
-                        Umur: {calcAgeString(eq.install_date || eq.purchase_date)}
+                      <p className="truncate font-mono text-[10px] text-slate-400">
+                        S/N: {eq.serial_number || '—'}
                       </p>
                     </td>
-                    <td className="px-4 py-3.5">
+                    <td className="max-w-[180px] px-3 py-2">
+                      <p className="truncate font-medium text-slate-700" title={eq.location}>
+                        {eq.location}
+                      </p>
+                      <p className="truncate text-[10px] text-slate-400">{eq.unit_branch}</p>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2 font-mono text-[10px] text-slate-600">
+                      <p>B: {formatDate(eq.purchase_date)}</p>
+                      <p>
+                        P: {formatDate(eq.install_date)}{' '}
+                        <span className="font-sans text-sky-700">({calcAgeString(eq.install_date || eq.purchase_date)})</span>
+                      </p>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2">
                       <StatusBadge status={eq.status} />
                       {eq.next_pm_date && (
-                        <p className="mt-1 font-mono text-[10px] text-slate-500">
-                          PM: {formatDate(eq.next_pm_date)}
-                        </p>
+                        <p className="mt-0.5 font-mono text-[10px] text-slate-500">PM: {formatDate(eq.next_pm_date)}</p>
                       )}
                     </td>
-                    <td className="px-4 py-3.5 text-center">
-                      <div className="inline-flex items-center gap-2">
+                    <td className="whitespace-nowrap px-3 py-2 text-center">
+                      <div className="inline-flex items-center gap-1">
                         <span
-                          title="Total Pemeliharaan"
-                          className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700"
+                          title="Pemeliharaan"
+                          className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700"
                         >
-                          <Wrench className="h-3 w-3 text-sky-600" />
+                          <Wrench className="h-2.5 w-2.5 text-sky-600" />
                           {eq.maintenance_count || 0}
                         </span>
                         <span
-                          title="Total Pergantian Part"
-                          className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700"
+                          title="Ganti Part"
+                          className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700"
                         >
-                          <Cpu className="h-3 w-3 text-indigo-600" />
+                          <Cpu className="h-2.5 w-2.5 text-indigo-600" />
                           {eq.replacement_count || 0}
                         </span>
                       </div>
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-right">
-                      <div className="inline-flex items-center gap-1">
+                    <td className="whitespace-nowrap px-3 py-2 text-right">
+                      <div className="inline-flex items-center gap-0.5">
                         <Link
                           to={`/equipment/${eq.id}`}
-                          className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
+                          className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-1 text-[10px] font-bold text-sky-700 hover:bg-sky-100"
                         >
-                          <Eye className="h-3.5 w-3.5" />
-                          Riwayat
+                          <Eye className="h-3 w-3" /> Kartu
                         </Link>
                         {canEdit && (
                           <button
@@ -285,7 +277,7 @@ export function EquipmentListPage() {
                               setEditing(eq);
                               setModalOpen(true);
                             }}
-                            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+                            className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
                             title="Edit Alat"
                           >
                             <Edit2 className="h-3.5 w-3.5" />
@@ -295,7 +287,7 @@ export function EquipmentListPage() {
                           <button
                             type="button"
                             onClick={() => handleDelete(eq)}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                             title="Hapus Alat"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -309,14 +301,22 @@ export function EquipmentListPage() {
             </tbody>
           </table>
         </div>
+
+        <Pagination
+          page={page}
+          limit={limit}
+          total={total}
+          totalPages={totalPages}
+          onPageChange={setPage}
+          onLimitChange={(n) => {
+            setLimit(n);
+            setPage(1);
+          }}
+          label="peralatan"
+        />
       </div>
 
-      <EquipmentFormModal
-        open={modalOpen}
-        onClose={() => setModalOpen(false)}
-        editing={editing}
-        onSaved={() => load()}
-      />
+      <EquipmentFormModal open={modalOpen} onClose={() => setModalOpen(false)} editing={editing} onSaved={() => load()} />
     </div>
   );
 }

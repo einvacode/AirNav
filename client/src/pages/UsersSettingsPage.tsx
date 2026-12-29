@@ -1,5 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import { Building2, Edit2, KeyRound, Plus, Shield, UserCheck, UserCircle2, UserX } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Building2,
+  Download,
+  Edit2,
+  FileText,
+  Image as ImageIcon,
+  KeyRound,
+  Plus,
+  Shield,
+  Trash2,
+  Upload,
+  UserCheck,
+  UserCircle2,
+  UserX,
+} from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { Role, User } from '../types';
@@ -24,12 +38,21 @@ export function UsersSettingsPage() {
   // Own password
   const [pwForm, setPwForm] = useState({ current_password: '', new_password: '' });
 
-  // Branch settings
+  // Branch & Company Profile settings
   const [branchForm, setBranchForm] = useState({
     org_name: settings.org_name || '',
     branch_name: settings.branch_name || '',
     branch_code: settings.branch_code || '',
+    company_address: settings.company_address || '',
+    company_phone: settings.company_phone || '',
+    company_email: settings.company_email || '',
+    company_website: settings.company_website || '',
+    company_profile: settings.company_profile || '',
   });
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [uploadingDoc, setUploadingDoc] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const docInputRef = useRef<HTMLInputElement | null>(null);
 
   // Create / Edit user form (Admin)
   const [uForm, setUForm] = useState({
@@ -56,6 +79,11 @@ export function UsersSettingsPage() {
       org_name: settings.org_name || '',
       branch_name: settings.branch_name || '',
       branch_code: settings.branch_code || '',
+      company_address: settings.company_address || '',
+      company_phone: settings.company_phone || '',
+      company_email: settings.company_email || '',
+      company_website: settings.company_website || '',
+      company_profile: settings.company_profile || '',
     });
   }, [settings]);
 
@@ -110,7 +138,65 @@ export function UsersSettingsPage() {
     try {
       const updated = await api.put<any>('/auth/settings', branchForm);
       setSettings(updated);
-      flash('Pengaturan kop cabang AirNav berhasil disimpan.');
+      flash('Profil perusahaan & kop laporan berhasil disimpan.');
+    } catch (err: any) {
+      flash(err.message, true);
+    }
+  };
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingLogo(true);
+    try {
+      const fd = new FormData();
+      fd.append('logo', file);
+      const res = await api.post<{ message: string; settings: any }>('/auth/logo', fd);
+      setSettings(res.settings);
+      flash(res.message);
+    } catch (err: any) {
+      flash(err.message, true);
+    } finally {
+      setUploadingLogo(false);
+      if (logoInputRef.current) logoInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteLogo = async () => {
+    if (!confirm('Hapus logo perusahaan dan kembali ke ikon bawaan?')) return;
+    try {
+      const res = await api.delete<{ message: string; settings: any }>('/auth/logo');
+      setSettings(res.settings);
+      flash(res.message);
+    } catch (err: any) {
+      flash(err.message, true);
+    }
+  };
+
+  const handleCompanyDocUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingDoc(true);
+    try {
+      const fd = new FormData();
+      fd.append('document', file);
+      const res = await api.post<{ message: string; settings: any }>('/auth/company-doc', fd);
+      setSettings(res.settings);
+      flash(res.message);
+    } catch (err: any) {
+      flash(err.message, true);
+    } finally {
+      setUploadingDoc(false);
+      if (docInputRef.current) docInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteCompanyDoc = async () => {
+    if (!confirm('Hapus dokumen profil perusahaan ini?')) return;
+    try {
+      const res = await api.delete<{ message: string; settings: any }>('/auth/company-doc');
+      setSettings(res.settings);
+      flash(res.message);
     } catch (err: any) {
       flash(err.message, true);
     }
@@ -371,50 +457,224 @@ export function UsersSettingsPage() {
           </form>
         </div>
 
-        {/* Branch Kop Settings (Admin) */}
-        {isAdmin && (
-          <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs lg:col-span-2">
-            <div className="mb-4 flex items-center gap-2">
+        {/* Company Profile & Logo Settings (Visible to all, Editable by Admin) */}
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs lg:col-span-2">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
               <Building2 className="h-5 w-5 text-sky-700" />
-              <h2 className="text-base font-bold text-slate-900">Identitas Cabang / Kop Laporan PDF</h2>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Profil Perusahaan, Logo &amp; Kop Laporan Resmi
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Logo dan profil perusahaan tampil otomatis di halaman Login, Sidebar, Label Stiker QR Code, dan Kop Laporan PDF.
+                </p>
+              </div>
             </div>
-            <form onSubmit={handleSaveBranch} className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Instansi</label>
-                <input
-                  value={branchForm.org_name}
-                  onChange={(e) => setBranchForm({ ...branchForm, org_name: e.target.value })}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
-                />
+          </div>
+
+          <div className="mb-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+            {/* Upload Logo Card */}
+            <div className="flex items-center gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="flex h-20 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-200 bg-white p-2">
+                {settings.company_logo ? (
+                  <img
+                    src={`/uploads/${settings.company_logo}`}
+                    alt="Logo Perusahaan"
+                    className="h-full w-full object-contain"
+                  />
+                ) : (
+                  <ImageIcon className="h-8 w-8 text-slate-300" />
+                )}
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Cabang / Unit</label>
-                <input
-                  value={branchForm.branch_name}
-                  onChange={(e) => setBranchForm({ ...branchForm, branch_name: e.target.value })}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
-                />
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <p className="text-xs font-bold text-slate-900">Logo Perusahaan / Instansi</p>
+                  <p className="text-[11px] text-slate-500">Format PNG / JPG / WEBP / SVG (maks. 5 MB)</p>
+                </div>
+                {isAdmin && (
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleLogoUpload}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingLogo}
+                      onClick={() => logoInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B2545] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#134074] disabled:opacity-50"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      {uploadingLogo ? 'Mengunggah...' : settings.company_logo ? 'Ganti Logo' : 'Upload Logo'}
+                    </button>
+                    {settings.company_logo && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteLogo}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" /> Hapus
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Lokasi ICAO / IATA</label>
-                <input
-                  value={branchForm.branch_code}
-                  onChange={(e) => setBranchForm({ ...branchForm, branch_code: e.target.value })}
-                  placeholder="WIII / CGK"
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
-                />
+            </div>
+
+            {/* Upload Company Profile Document Card */}
+            <div className="flex items-center gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="flex h-20 w-20 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-sky-700">
+                <FileText className="h-8 w-8" />
               </div>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <p className="text-xs font-bold text-slate-900">Dokumen Profil Perusahaan (PDF / DOC)</p>
+                  <p className="truncate text-[11px] text-slate-500">
+                    {settings.company_profile_doc_name || 'Belum ada dokumen profil perusahaan yang diunggah.'}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {settings.company_profile_doc && (
+                    <a
+                      href={`/uploads/${settings.company_profile_doc}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-700 hover:bg-sky-100"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Buka Dokumen
+                    </a>
+                  )}
+                  {isAdmin && (
+                    <>
+                      <input
+                        ref={docInputRef}
+                        type="file"
+                        accept=".pdf,.doc,.docx,.ppt,.pptx,image/*"
+                        onChange={handleCompanyDocUpload}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingDoc}
+                        onClick={() => docInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-700 disabled:opacity-50"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        {uploadingDoc ? 'Mengunggah...' : settings.company_profile_doc ? 'Ganti File' : 'Upload Profil'}
+                      </button>
+                      {settings.company_profile_doc && (
+                        <button
+                          type="button"
+                          onClick={handleDeleteCompanyDoc}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Company Text Details Form */}
+          <form onSubmit={handleSaveBranch} className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Perusahaan / Instansi</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.org_name}
+                onChange={(e) => setBranchForm({ ...branchForm, org_name: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Nama Cabang / Divisi</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.branch_name}
+                onChange={(e) => setBranchForm({ ...branchForm, branch_name: e.target.value })}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Lokasi ICAO / IATA</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.branch_code}
+                onChange={(e) => setBranchForm({ ...branchForm, branch_code: e.target.value })}
+                placeholder="WIII / CGK"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Telepon Kantor</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.company_phone}
+                onChange={(e) => setBranchForm({ ...branchForm, company_phone: e.target.value })}
+                placeholder="(021) 5591-5000"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Email Resmi</label>
+              <input
+                disabled={!isAdmin}
+                type="email"
+                value={branchForm.company_email}
+                onChange={(e) => setBranchForm({ ...branchForm, company_email: e.target.value })}
+                placeholder="teknik@airnavindonesia.co.id"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Website</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.company_website}
+                onChange={(e) => setBranchForm({ ...branchForm, company_website: e.target.value })}
+                placeholder="https://www.airnavindonesia.co.id"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Alamat Kantor / Site</label>
+              <input
+                disabled={!isAdmin}
+                value={branchForm.company_address}
+                onChange={(e) => setBranchForm({ ...branchForm, company_address: e.target.value })}
+                placeholder="Jl. Ir. H. Juanda No. 1, Tangerang, Banten"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Profil / Deskripsi Singkat Perusahaan &amp; Unit</label>
+              <textarea
+                disabled={!isAdmin}
+                rows={3}
+                value={branchForm.company_profile}
+                onChange={(e) => setBranchForm({ ...branchForm, company_profile: e.target.value })}
+                placeholder="Deskripsi singkat layanan navigasi penerbangan / unit teknik cabang..."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            {isAdmin && (
               <div className="sm:col-span-3">
                 <button
                   type="submit"
                   className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
                 >
-                  Simpan Pengaturan Cabang
+                  Simpan Profil Perusahaan
                 </button>
               </div>
-            </form>
-          </div>
-        )}
+            )}
+          </form>
+        </div>
       </div>
 
       {/* Add / Edit User Modal */}

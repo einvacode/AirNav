@@ -3,6 +3,7 @@ import cors from 'cors';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { initDatabase, UPLOADS_DIR } from './db.js';
 import authRoutes from './routes/auth.js';
@@ -27,6 +28,27 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+
+// Lightweight built-in gzip compression for fast LAN transfer of JSON/assets
+app.use((req, res, next) => {
+  const accept = String(req.headers['accept-encoding'] || '');
+  if (!accept.includes('gzip') || req.path.startsWith('/api/reports/export/') || req.path.startsWith('/api/backup/local/download')) {
+    return next();
+  }
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const jsonStr = JSON.stringify(body);
+    if (jsonStr.length < 1024) {
+      return origJson(body);
+    }
+    const gz = zlib.gzipSync(jsonStr);
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    return res.send(gz);
+  };
+  next();
+});
 
 // Static uploaded attachments
 app.use('/uploads', express.static(UPLOADS_DIR));

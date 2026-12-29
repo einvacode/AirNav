@@ -103,7 +103,14 @@ router.get('/', requireAuth, (req, res) => {
   const totalReplacements = db.prepare('SELECT COUNT(*) as c FROM part_replacements').get().c;
   const totalMaintenance = db.prepare('SELECT COUNT(*) as c FROM maintenance_logs').get().c;
 
-  // Part durability alerts (EXPIRED or within reminder_before_days)
+  // Part durability alerts filtered directly in SQLite (scalable to tens of thousands of parts!)
+  const durabilityAlertCount = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM part_replacements r
+    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
+      AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
+  `).get().c;
+
   const durabilityAlerts = db.prepare(`
     SELECT
       r.*,
@@ -113,11 +120,13 @@ router.get('/', requireAuth, (req, res) => {
       e.location AS equipment_location
     FROM part_replacements r
     JOIN equipment e ON e.id = r.equipment_id
-    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0
-  `).all()
-    .map(enrichDurability)
-    .filter((r) => r.durability_status === 'EXPIRED' || r.durability_status === 'REMINDER')
-    .sort((a, b) => (a.days_remaining ?? 9999) - (b.days_remaining ?? 9999));
+    WHERE r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
+      AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')
+    ORDER BY r.next_service_due ASC
+    LIMIT 8
+  `).all().map(enrichDurability);
+
+  const lowStockTotal = db.prepare('SELECT COUNT(*) AS c FROM spare_parts WHERE stock_qty <= min_stock').get().c;
 
   res.json({
     kpis: {
@@ -129,8 +138,8 @@ router.get('/', requireAuth, (req, res) => {
       availability_pct: availabilityPct,
       pm_overdue: pmStats.overdue || 0,
       pm_due_soon: pmStats.due_soon || 0,
-      low_stock_count: lowStockParts.length,
-      durability_alert_count: durabilityAlerts.length,
+      low_stock_count: lowStockTotal,
+      durability_alert_count: durabilityAlertCount,
       total_maintenance: totalMaintenance,
       total_replacements: totalReplacements,
     },
@@ -138,7 +147,7 @@ router.get('/', requireAuth, (req, res) => {
     monthly_trend: monthlyTrend,
     urgent_schedules: urgentSchedules,
     low_stock_parts: lowStockParts,
-    durability_alerts: durabilityAlerts.slice(0, 8),
+    durability_alerts: durabilityAlerts,
     recent_maintenance: recentMaintenance,
     recent_replacements: recentReplacements,
   });

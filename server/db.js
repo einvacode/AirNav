@@ -17,6 +17,9 @@ const DB_PATH = path.join(DATA_DIR, 'airnav.db');
 export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA cache_size = -32000;');
+db.exec('PRAGMA temp_store = MEMORY;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 export function initDatabase() {
@@ -214,7 +217,20 @@ function runMigrations() {
   addColumnIfMissing('part_replacements', 'next_service_due TEXT');
   addColumnIfMissing('part_replacements', 'is_active_installed INTEGER NOT NULL DEFAULT 1');
 
-  db.exec('CREATE INDEX IF NOT EXISTS idx_part_rep_due ON part_replacements(next_service_due);');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_part_rep_due ON part_replacements(next_service_due);
+    CREATE INDEX IF NOT EXISTS idx_part_rep_maint ON part_replacements(maintenance_id);
+    CREATE INDEX IF NOT EXISTS idx_part_rep_active_due ON part_replacements(is_active_installed, expected_life_days, next_service_due);
+    CREATE INDEX IF NOT EXISTS idx_eq_cat_status_code ON equipment(category, status, code);
+    CREATE INDEX IF NOT EXISTS idx_eq_location ON equipment(location);
+    CREATE INDEX IF NOT EXISTS idx_eq_sn ON equipment(serial_number);
+    CREATE INDEX IF NOT EXISTS idx_maint_eq_date ON maintenance_logs(equipment_id, start_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_maint_type_date ON maintenance_logs(type, start_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_pm_eq_active_due ON pm_schedules(equipment_id, is_active, next_due_date);
+    CREATE INDEX IF NOT EXISTS idx_sp_cat_stock ON spare_parts(category, stock_qty, min_stock);
+    CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
+    CREATE INDEX IF NOT EXISTS idx_att_maint ON attachments(maintenance_id);
+  `);
 }
 
 function ensureDurabilityAndAllEquipmentPm() {

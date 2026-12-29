@@ -1,8 +1,62 @@
 import express from 'express';
-import { db } from '../db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import multer from 'multer';
+import { db, UPLOADS_DIR } from '../db.js';
 import { hashPassword, verifyPassword, signToken, requireAuth, requireRole } from '../auth.js';
 
 const router = express.Router();
+
+const brandingStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase().slice(0, 12);
+    cb(null, `company-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`);
+  },
+});
+
+const uploadLogo = multer({
+  storage: brandingStorage,
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype && file.mimetype.startsWith('image/')) cb(null, true);
+    else cb(new Error('File logo harus berupa gambar (PNG, JPG, WEBP, atau SVG).'));
+  },
+});
+
+const uploadCompanyDoc = multer({
+  storage: brandingStorage,
+  limits: { fileSize: 20 * 1024 * 1024 },
+});
+
+const PUBLIC_SETTING_KEYS = [
+  'org_name',
+  'branch_name',
+  'branch_code',
+  'company_address',
+  'company_phone',
+  'company_email',
+  'company_website',
+  'company_profile',
+  'company_logo',
+  'company_profile_doc',
+  'company_profile_doc_name',
+];
+
+function getPublicSettings() {
+  const rows = db.prepare('SELECT key, value FROM app_settings').all();
+  const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  const result = {};
+  for (const k of PUBLIC_SETTING_KEYS) {
+    if (map[k] !== undefined) result[k] = map[k];
+  }
+  return result;
+}
+
+// GET /api/auth/public-profile (Unauthenticated: for Login screen logo & company identity)
+router.get('/public-profile', (req, res) => {
+  res.json(getPublicSettings());
+});
 
 // POST /api/auth/login
 router.post('/login', (req, res) => {
@@ -37,8 +91,7 @@ router.get('/me', requireAuth, (req, res) => {
   if (!user || !user.is_active) {
     return res.status(401).json({ error: 'Akun tidak aktif.' });
   }
-  const settingsRows = db.prepare('SELECT key, value FROM app_settings').all();
-  const settings = Object.fromEntries(settingsRows.map((r) => [r.key, r.value]));
+  const settings = getPublicSettings();
   res.json({ user, settings });
 });
 
@@ -174,13 +227,72 @@ router.put('/users/:id', requireAuth, requireRole('admin'), (req, res) => {
 
 // PUT /api/auth/settings (Admin only)
 router.put('/settings', requireAuth, requireRole('admin'), (req, res) => {
-  const { org_name, branch_name, branch_code } = req.body || {};
+  const b = req.body || {};
+  const allowed = [
+    'org_name',
+    'branch_name',
+    'branch_code',
+    'company_address',
+    'company_phone',
+    'company_email',
+    'company_website',
+    'company_profile',
+  ];
   const stmt = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
-  if (org_name !== undefined) stmt.run('org_name', String(org_name));
-  if (branch_name !== undefined) stmt.run('branch_name', String(branch_name));
-  if (branch_code !== undefined) stmt.run('branch_code', String(branch_code));
-  const rows = db.prepare('SELECT key, value FROM app_settings').all();
-  res.json(Object.fromEntries(rows.map((r) => [r.key, r.value])));
+  for (const key of allowed) {
+    if (b[key] !== undefined) {
+      stmt.run(key, String(b[key]));
+    }
+  }
+  res.json(getPublicSettings());
+});
+
+// POST /api/auth/logo (Admin only: upload company logo image)
+router.post('/logo', requireAuth, requireRole('admin'), (req, res) => {
+  uploadLogo.single('logo')(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message || 'Gagal mengunggah logo.' });
+    if (!req.file) return res.status(400).json({ error: 'File gambar logo wajib dipilih.' });
+
+    const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_logo'").get();
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('company_logo', ?)").run(req.file.filename);
+    if (prev?.value) {
+      fs.unlink(path.join(UPLOADS_DIR, path.basename(prev.value)), () => {});
+    }
+    res.json({ message: 'Logo perusahaan berhasil diunggah.', settings: getPublicSettings() });
+  });
+});
+
+// DELETE /api/auth/logo (Admin only)
+router.delete('/logo', requireAuth, requireRole('admin'), (req, res) => {
+  const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_logo'").get();
+  db.prepare("DELETE FROM app_settings WHERE key = 'company_logo'").run();
+  if (prev?.value) {
+    fs.unlink(path.join(UPLOADS_DIR, path.basename(prev.value)), () => {});
+  }
+  res.json({ message: 'Logo perusahaan dihapus.', settings: getPublicSettings() });
+});
+
+// POST /api/auth/company-doc (Admin only: upload company profile PDF/document)
+router.post('/company-doc', requireAuth, requireRole('admin'), uploadCompanyDoc.single('document'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'File dokumen profil perusahaan wajib dipilih.' });
+  const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_profile_doc'").get();
+  const stmt = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
+  stmt.run('company_profile_doc', req.file.filename);
+  stmt.run('company_profile_doc_name', req.file.originalname);
+  if (prev?.value) {
+    fs.unlink(path.join(UPLOADS_DIR, path.basename(prev.value)), () => {});
+  }
+  res.json({ message: 'Dokumen profil perusahaan berhasil diunggah.', settings: getPublicSettings() });
+});
+
+// DELETE /api/auth/company-doc (Admin only)
+router.delete('/company-doc', requireAuth, requireRole('admin'), (req, res) => {
+  const prev = db.prepare("SELECT value FROM app_settings WHERE key = 'company_profile_doc'").get();
+  db.prepare("DELETE FROM app_settings WHERE key IN ('company_profile_doc', 'company_profile_doc_name')").run();
+  if (prev?.value) {
+    fs.unlink(path.join(UPLOADS_DIR, path.basename(prev.value)), () => {});
+  }
+  res.json({ message: 'Dokumen profil perusahaan dihapus.', settings: getPublicSettings() });
 });
 
 export default router;

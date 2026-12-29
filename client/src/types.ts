@@ -22,6 +22,14 @@ export interface AppSettings {
   org_name?: string;
   branch_name?: string;
   branch_code?: string;
+  company_address?: string;
+  company_phone?: string;
+  company_email?: string;
+  company_website?: string;
+  company_profile?: string;
+  company_logo?: string;
+  company_profile_doc?: string;
+  company_profile_doc_name?: string;
 }
 
 export interface Equipment {
@@ -84,6 +92,7 @@ export interface MaintenanceLog {
   equipment_location?: string;
   parts_replaced_count?: number;
   attachments_count?: number;
+  replaced_parts?: Partial<PartReplacement>[];
 }
 
 export interface SparePart {
@@ -194,6 +203,31 @@ export interface TimelineItem {
     measurements?: string;
   };
   ref_id?: number;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  total_pages: number;
+  low_total?: number;
+  alert_total?: number;
+  counts?: {
+    all: number;
+    overdue: number;
+    due_soon: number;
+    on_track: number;
+  };
+}
+
+export interface EquipmentOption {
+  id: number;
+  code: string;
+  name: string;
+  category: EquipmentCategory;
+  location: string;
+  status: EquipmentStatus;
 }
 
 export interface EquipmentDetailResponse {

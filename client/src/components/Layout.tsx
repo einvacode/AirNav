@@ -72,18 +72,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
       >
         {/* Brand */}
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-lg shadow-sky-900/40">
-              <Radar className="h-6 w-6" />
-            </div>
-            <div>
+          <div className="flex items-center gap-3 min-w-0">
+            {settings.company_logo ? (
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white p-1 shadow-lg shadow-sky-900/40">
+                <img
+                  src={`/uploads/${settings.company_logo}`}
+                  alt="Logo"
+                  className="h-full w-full object-contain"
+                />
+              </div>
+            ) : (
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-lg shadow-sky-900/40">
+                <Radar className="h-6 w-6" />
+              </div>
+            )}
+            <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-base font-extrabold tracking-tight text-white">SIPAL</span>
-                <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
+                <span className="truncate text-base font-extrabold tracking-tight text-white">SIPAL</span>
+                <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-300">
                   AirNav
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400">CNS-ATM AssetCare</p>
+              <p className="truncate text-[11px] text-slate-400">
+                {settings.branch_code || 'CNS-ATM AssetCare'}
+              </p>
             </div>
           </div>
           <button

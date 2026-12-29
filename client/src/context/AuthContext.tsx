@@ -26,6 +26,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshMe = async () => {
+    // Always fetch public company profile/logo so Login screen shows it too
+    api
+      .get<AppSettings>('/auth/public-profile')
+      .then((pub) => {
+        if (pub && Object.keys(pub).length > 0) {
+          setSettings((prev) => ({ ...prev, ...pub }));
+        }
+      })
+      .catch(() => {});
+
     const token = getToken();
     if (!token) {
       setUser(null);

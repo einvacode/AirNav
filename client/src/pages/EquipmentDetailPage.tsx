@@ -54,6 +54,11 @@ import {
 import { exportEquipmentCardPdf } from '../lib/pdfExport';
 import { EquipmentFormModal } from '../components/EquipmentFormModal';
 import { Modal } from '../components/Modal';
+import {
+  MultiPartReplacementInput,
+  serializePartDrafts,
+  type InlinePartDraft,
+} from '../components/MultiPartReplacementInput';
 
 type TabKey = 'timeline' | 'specs' | 'maintenance' | 'parts' | 'schedules' | 'attachments' | 'qr';
 
@@ -75,6 +80,8 @@ export function EquipmentDetailPage() {
   const [uploadModal, setUploadModal] = useState(false);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [spareParts, setSpareParts] = useState<SparePart[]>([]);
+  const [maintInlineParts, setMaintInlineParts] = useState<InlinePartDraft[]>([]);
+  const [pmInlineParts, setPmInlineParts] = useState<InlinePartDraft[]>([]);
 
   // Quick PM Schedule create form
   const [pmForm, setPmForm] = useState({
@@ -188,10 +195,13 @@ export function EquipmentDetailPage() {
         downtime_minutes: Number(mForm.downtime_minutes) || 0,
         cost: Number(mForm.cost) || 0,
         condition_before: detail.equipment.status,
+        part_replacements: serializePartDrafts(maintInlineParts),
       });
       setMaintModal(false);
+      setMaintInlineParts([]);
       setMForm((f) => ({ ...f, title: '', symptoms: '', root_cause: '', actions_taken: '', measurements: '', notes: '' }));
       await load();
+      api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
     } finally {
       setSubmitting(false);
     }
@@ -301,9 +311,12 @@ export function EquipmentDetailPage() {
       await api.post(`/schedules/${execPm.id}/complete`, {
         ...execPmForm,
         downtime_minutes: Number(execPmForm.downtime_minutes) || 0,
+        part_replacements: serializePartDrafts(pmInlineParts),
       });
       setExecPm(null);
+      setPmInlineParts([]);
       await load();
+      api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
     } finally {
       setSubmitting(false);
     }
@@ -751,6 +764,28 @@ export function EquipmentDetailPage() {
                         <span className="font-bold text-sky-800">Pengukuran:</span> {m.measurements}
                       </div>
                     )}
+                    {m.replaced_parts && m.replaced_parts.length > 0 && (
+                      <div className="rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 sm:col-span-2">
+                        <p className="mb-1.5 text-[11px] font-bold text-indigo-900">
+                          Part Diganti ({m.replaced_parts.length}):
+                        </p>
+                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                          {m.replaced_parts.map((rp, idx) => (
+                            <div key={rp.id || idx} className="rounded-lg bg-white px-2.5 py-1.5 text-[11px] ring-1 ring-indigo-100">
+                              <p className="font-bold text-slate-800">
+                                {rp.part_name} ({rp.quantity} {rp.unit || 'Unit'})
+                                {rp.part_brand ? <span className="font-normal text-sky-700"> • {rp.part_brand}</span> : null}
+                              </p>
+                              {(rp.old_serial_number || rp.new_serial_number) && (
+                                <p className="font-mono text-[10px] text-slate-500">
+                                  S/N: {rp.old_serial_number || '-'} → {rp.new_serial_number || '-'}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center justify-between border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
                     <span>
@@ -1170,9 +1205,18 @@ export function EquipmentDetailPage() {
           <div className="qr-label-card mx-auto flex max-w-md items-center gap-5 rounded-2xl border-2 border-[#0B2545] bg-white p-5 shadow-sm">
             {qrDataUrl && <img src={qrDataUrl} alt="QR Code" className="h-36 w-36 shrink-0" />}
             <div className="min-w-0 space-y-1">
-              <p className="text-[10px] font-extrabold uppercase tracking-widest text-sky-700">
-                AIRNAV INDONESIA • CNS-ATM
-              </p>
+              <div className="flex items-center gap-2">
+                {settings.company_logo && (
+                  <img
+                    src={`/uploads/${settings.company_logo}`}
+                    alt="Logo"
+                    className="h-5 w-5 shrink-0 object-contain"
+                  />
+                )}
+                <p className="truncate text-[10px] font-extrabold uppercase tracking-widest text-sky-700">
+                  {settings.org_name || 'AIRNAV INDONESIA'} • {settings.branch_code || 'CNS-ATM'}
+                </p>
+              </div>
               <p className="font-mono text-lg font-extrabold text-[#0B2545]">{eq.code}</p>
               <p className="text-xs font-bold text-slate-900">{eq.name}</p>
               <p className="font-mono text-[10px] text-slate-600">S/N: {eq.serial_number || '-'}</p>
@@ -1313,6 +1357,14 @@ export function EquipmentDetailPage() {
               />
             </div>
           </div>
+
+          <MultiPartReplacementInput
+            items={maintInlineParts}
+            onChange={setMaintInlineParts}
+            spareParts={spareParts}
+            defaultReason={mForm.type === 'PREVENTIVE' ? 'PREVENTIVE' : 'RUSAK'}
+          />
+
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <button type="button" onClick={() => setMaintModal(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
               Batal
@@ -1722,6 +1774,14 @@ export function EquipmentDetailPage() {
               />
             </div>
           </div>
+
+          <MultiPartReplacementInput
+            items={pmInlineParts}
+            onChange={setPmInlineParts}
+            spareParts={spareParts}
+            defaultReason="PREVENTIVE"
+          />
+
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <button type="button" onClick={() => setExecPm(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
               Batal

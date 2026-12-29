@@ -1,6 +1,7 @@
 import express from 'express';
 import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
+import { calcNextServiceDue } from '../durability.js';
 
 const router = express.Router();
 
@@ -27,9 +28,12 @@ function safeParseJson(str, fallback) {
   }
 }
 
-// GET /api/schedules
+// GET /api/schedules (SQL-filtered + server-side paginated + summary counts)
 router.get('/', requireAuth, (req, res) => {
-  const { category = '', status = '', equipment_id = '' } = req.query;
+  const { category = '', status = '', equipment_id = '', search = '', page, limit } = req.query;
+  const today = new Date().toISOString().slice(0, 10);
+  const in7Days = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+
   const conditions = [];
   const params = [];
 
@@ -41,12 +45,36 @@ router.get('/', requireAuth, (req, res) => {
     conditions.push('p.equipment_id = ?');
     params.push(Number(equipment_id));
   }
+  if (search) {
+    conditions.push('(p.title LIKE ? OR e.code LIKE ? OR e.name LIKE ? OR e.location LIKE ? OR p.assigned_to LIKE ?)');
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q);
+  }
+  if (status === 'OVERDUE') {
+    conditions.push('p.is_active = 1 AND p.next_due_date < ?');
+    params.push(today);
+  } else if (status === 'DUE_SOON') {
+    conditions.push('p.is_active = 1 AND p.next_due_date >= ? AND p.next_due_date <= ?');
+    params.push(today, in7Days);
+  } else if (status === 'ON_TRACK') {
+    conditions.push('p.is_active = 1 AND p.next_due_date > ?');
+    params.push(in7Days);
+  }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const today = new Date().toISOString().slice(0, 10);
-  const in7Days = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+  const isPaginated = page !== undefined || limit !== undefined;
+  const pageNum = Math.max(1, Number(page) || 1);
+  const limitNum = Math.min(200, Math.max(5, Number(limit) || 25));
+  const offset = (pageNum - 1) * limitNum;
 
-  let rows = db.prepare(`
+  const total = db.prepare(`
+    SELECT COUNT(*) AS c
+    FROM pm_schedules p
+    JOIN equipment e ON e.id = p.equipment_id
+    ${where}
+  `).get(...params).c;
+
+  const baseSql = `
     SELECT
       p.*,
       e.code AS equipment_code,
@@ -58,7 +86,12 @@ router.get('/', requireAuth, (req, res) => {
     JOIN equipment e ON e.id = p.equipment_id
     ${where}
     ORDER BY p.is_active DESC, p.next_due_date ASC
-  `).all(...params).map((r) => {
+  `;
+
+  const rows = (isPaginated
+    ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
+    : db.prepare(baseSql).all(...params)
+  ).map((r) => {
     let due_status = 'ON_TRACK';
     if (!r.is_active) due_status = 'INACTIVE';
     else if (r.next_due_date < today) due_status = 'OVERDUE';
@@ -71,8 +104,29 @@ router.get('/', requireAuth, (req, res) => {
     };
   });
 
-  if (status && status !== 'ALL') {
-    rows = rows.filter((r) => r.due_status === status);
+  if (isPaginated) {
+    const counts = db.prepare(`
+      SELECT
+        COUNT(*) AS all_count,
+        SUM(CASE WHEN is_active = 1 AND next_due_date < ? THEN 1 ELSE 0 END) AS overdue,
+        SUM(CASE WHEN is_active = 1 AND next_due_date >= ? AND next_due_date <= ? THEN 1 ELSE 0 END) AS due_soon,
+        SUM(CASE WHEN is_active = 1 AND next_due_date > ? THEN 1 ELSE 0 END) AS on_track
+      FROM pm_schedules
+    `).get(today, today, in7Days, in7Days);
+
+    return res.json({
+      items: rows,
+      total,
+      counts: {
+        all: counts.all_count || 0,
+        overdue: counts.overdue || 0,
+        due_soon: counts.due_soon || 0,
+        on_track: counts.on_track || 0,
+      },
+      page: pageNum,
+      limit: limitNum,
+      total_pages: Math.max(1, Math.ceil(total / limitNum)),
+    });
   }
 
   res.json(rows);
@@ -201,6 +255,87 @@ router.post('/:id/complete', requireAuth, requireRole('admin', 'technician'), (r
     if (b.condition_after && ['NORMAL', 'DEGRADED', 'MAINTENANCE', 'FAULT'].includes(b.condition_after)) {
       db.prepare("UPDATE equipment SET status = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
         .run(b.condition_after, sched.equipment_id);
+    }
+
+    // Optional multiple part replacements during PM execution
+    if (Array.isArray(b.part_replacements) && b.part_replacements.length > 0) {
+      const eq = db.prepare('SELECT code FROM equipment WHERE id = ?').get(sched.equipment_id);
+      const repStmt = db.prepare(`
+        INSERT INTO part_replacements (
+          equipment_id, maintenance_id, spare_part_id, replacement_date, part_name, part_brand, part_number,
+          quantity, unit, old_serial_number, new_serial_number, reason, old_part_disposition,
+          unit_cost, expected_life_days, reminder_before_days, durability_notes, next_service_due,
+          is_active_installed, technician_name, notes, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+      `);
+      const moveStmt = db.prepare(`
+        INSERT INTO stock_movements (spare_part_id, movement_type, quantity, reference_type, reference_id, notes, created_by)
+        VALUES (?, 'OUT', ?, 'REPLACEMENT', ?, ?, ?)
+      `);
+      const techName = b.technician_name?.trim() || req.user.full_name;
+
+      for (const pr of b.part_replacements) {
+        if (!pr.part_name && !pr.spare_part_id) continue;
+        let partName = pr.part_name || '';
+        let partBrand = pr.part_brand || '';
+        let partNumber = pr.part_number || '';
+        let unit = pr.unit || 'Unit';
+        let unitCost = Number(pr.unit_cost) || 0;
+        let expectedLifeDays = pr.expected_life_days !== undefined && pr.expected_life_days !== '' ? Math.max(0, Number(pr.expected_life_days) || 0) : null;
+        let reminderBeforeDays = pr.reminder_before_days !== undefined && pr.reminder_before_days !== '' ? Math.max(1, Number(pr.reminder_before_days) || 30) : null;
+        let durabilityNotes = pr.durability_notes || '';
+        const qty = Math.max(1, Number(pr.quantity) || 1);
+        const sparePartId = pr.spare_part_id ? Number(pr.spare_part_id) : null;
+
+        if (sparePartId) {
+          const sp = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(sparePartId);
+          if (sp) {
+            if (!partName) partName = sp.name;
+            if (!partBrand) partBrand = sp.brand || '';
+            if (!partNumber) partNumber = sp.part_number;
+            if (!pr.unit) unit = sp.unit;
+            if (!pr.unit_cost) unitCost = sp.unit_price;
+            if (expectedLifeDays === null) expectedLifeDays = sp.expected_life_days || 0;
+            if (reminderBeforeDays === null) reminderBeforeDays = sp.reminder_before_days || 30;
+            if (!durabilityNotes) durabilityNotes = sp.durability_notes || '';
+            const newQty = Math.max(0, sp.stock_qty - qty);
+            db.prepare("UPDATE spare_parts SET stock_qty = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+              .run(newQty, sparePartId);
+          }
+        }
+
+        expectedLifeDays = expectedLifeDays ?? 0;
+        reminderBeforeDays = reminderBeforeDays ?? 30;
+        const nextDue = calcNextServiceDue(doneDate, expectedLifeDays);
+
+        const repInfo = repStmt.run(
+          sched.equipment_id,
+          logInfo.lastInsertRowid,
+          sparePartId,
+          doneDate,
+          partName,
+          partBrand,
+          partNumber,
+          qty,
+          unit,
+          pr.old_serial_number || '',
+          pr.new_serial_number || '',
+          pr.reason || 'PREVENTIVE',
+          pr.old_part_disposition || 'DISIMPAN',
+          unitCost,
+          expectedLifeDays,
+          reminderBeforeDays,
+          durabilityNotes,
+          nextDue,
+          techName,
+          pr.notes || '',
+          req.user.id
+        );
+
+        if (sparePartId) {
+          moveStmt.run(sparePartId, qty, repInfo.lastInsertRowid, `Pergantian part saat PM ${eq?.code || ''} (${woNo})`, req.user.id);
+        }
+      }
     }
 
     db.exec('COMMIT');

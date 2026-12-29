@@ -66,13 +66,19 @@ export function createSnapshotObject({ includeFiles = true, createdBy = 'System'
   const files = [];
   if (includeFiles && fs.existsSync(UPLOADS_DIR)) {
     const MAX_EMBED_SIZE = 5 * 1024 * 1024; // 5 MB per file
-    for (const att of tables.attachments || []) {
-      const fp = path.join(UPLOADS_DIR, att.stored_name);
+    const fileNames = new Set((tables.attachments || []).map((a) => a.stored_name));
+    const settingsMap = Object.fromEntries((tables.app_settings || []).map((s) => [s.key, s.value]));
+    if (settingsMap.company_logo) fileNames.add(settingsMap.company_logo);
+    if (settingsMap.company_profile_doc) fileNames.add(settingsMap.company_profile_doc);
+
+    for (const storedName of fileNames) {
+      if (!storedName) continue;
+      const fp = path.join(UPLOADS_DIR, path.basename(storedName));
       if (fs.existsSync(fp)) {
         const stat = fs.statSync(fp);
         if (stat.size <= MAX_EMBED_SIZE) {
           files.push({
-            stored_name: att.stored_name,
+            stored_name: path.basename(storedName),
             content_base64: fs.readFileSync(fp).toString('base64'),
           });
         }

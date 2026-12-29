@@ -1,17 +1,27 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/LoginPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { EquipmentListPage } from './pages/EquipmentListPage';
-import { EquipmentDetailPage } from './pages/EquipmentDetailPage';
-import { MaintenancePage } from './pages/MaintenancePage';
-import { PartsPage } from './pages/PartsPage';
-import { SchedulesPage } from './pages/SchedulesPage';
-import { QrLabelsPage } from './pages/QrLabelsPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { BackupSyncPage } from './pages/BackupSyncPage';
-import { UsersSettingsPage } from './pages/UsersSettingsPage';
+
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const EquipmentListPage = lazy(() => import('./pages/EquipmentListPage').then((m) => ({ default: m.EquipmentListPage })));
+const EquipmentDetailPage = lazy(() => import('./pages/EquipmentDetailPage').then((m) => ({ default: m.EquipmentDetailPage })));
+const MaintenancePage = lazy(() => import('./pages/MaintenancePage').then((m) => ({ default: m.MaintenancePage })));
+const PartsPage = lazy(() => import('./pages/PartsPage').then((m) => ({ default: m.PartsPage })));
+const SchedulesPage = lazy(() => import('./pages/SchedulesPage').then((m) => ({ default: m.SchedulesPage })));
+const QrLabelsPage = lazy(() => import('./pages/QrLabelsPage').then((m) => ({ default: m.QrLabelsPage })));
+const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const BackupSyncPage = lazy(() => import('./pages/BackupSyncPage').then((m) => ({ default: m.BackupSyncPage })));
+const UsersSettingsPage = lazy(() => import('./pages/UsersSettingsPage').then((m) => ({ default: m.UsersSettingsPage })));
+
+function PageLoader() {
+  return (
+    <div className="flex h-64 items-center justify-center text-xs font-medium text-slate-500">
+      Memuat halaman...
+    </div>
+  );
+}
 
 function AppRoutes() {
   const { user, loading } = useAuth();
@@ -30,19 +40,21 @@ function AppRoutes() {
 
   return (
     <Layout>
-      <Routes>
-        <Route path="/" element={<DashboardPage />} />
-        <Route path="/equipment" element={<EquipmentListPage />} />
-        <Route path="/equipment/:id" element={<EquipmentDetailPage />} />
-        <Route path="/maintenance" element={<MaintenancePage />} />
-        <Route path="/parts" element={<PartsPage />} />
-        <Route path="/schedules" element={<SchedulesPage />} />
-        <Route path="/qr-labels" element={<QrLabelsPage />} />
-        <Route path="/reports" element={<ReportsPage />} />
-        <Route path="/backup" element={<BackupSyncPage />} />
-        <Route path="/settings" element={<UsersSettingsPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <Suspense fallback={<PageLoader />}>
+        <Routes>
+          <Route path="/" element={<DashboardPage />} />
+          <Route path="/equipment" element={<EquipmentListPage />} />
+          <Route path="/equipment/:id" element={<EquipmentDetailPage />} />
+          <Route path="/maintenance" element={<MaintenancePage />} />
+          <Route path="/parts" element={<PartsPage />} />
+          <Route path="/schedules" element={<SchedulesPage />} />
+          <Route path="/qr-labels" element={<QrLabelsPage />} />
+          <Route path="/reports" element={<ReportsPage />} />
+          <Route path="/backup" element={<BackupSyncPage />} />
+          <Route path="/settings" element={<UsersSettingsPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
     </Layout>
   );
 }
