@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -18,6 +18,7 @@ import {
   Radar,
   Globe,
   MapPin,
+  Smartphone,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ROLE_LABELS } from '../lib/constants';
@@ -30,6 +31,32 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [quickCode, setQuickCode] = useState('');
   const [quickErr, setQuickErr] = useState('');
+  const [installPrompt, setInstallPrompt] = useState<any>(null);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    installPrompt.prompt();
+    try {
+      await installPrompt.userChoice;
+    } catch {
+      // ignore
+    }
+    setInstallPrompt(null);
+  };
 
   const navItems = [
     { to: '/', label: isHq && activeBranchId === 'ALL' ? 'Command Center Pusat' : 'Dashboard', icon: LayoutDashboard, end: true },
@@ -133,6 +160,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
               {isHq ? 'Kantor Pusat (Semua Lokasi)' : `${user?.branch_code || ''} — ${user?.branch_name || ''}`}
             </p>
           </div>
+          {installPrompt && (
+            <button
+              type="button"
+              onClick={handleInstallPwa}
+              className="mb-2 flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500/20 px-3 py-2 text-xs font-bold text-sky-200 ring-1 ring-sky-400/40 transition hover:bg-sky-500/30 hover:text-white"
+            >
+              <Smartphone className="h-4 w-4" />
+              Install Aplikasi (PWA)
+            </button>
+          )}
           <button
             type="button"
             onClick={logout}

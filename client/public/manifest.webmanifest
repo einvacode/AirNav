@@ -1,0 +1,64 @@
+{
+  "id": "/",
+  "name": "SIPAL AirNav — Pemeliharaan Peralatan CNS-ATM",
+  "short_name": "SIPAL AirNav",
+  "description": "Sistem Informasi Pemeliharaan, Riwayat Peralatan, Penggantian Part, dan Jadwal PM Peralatan CNS-ATM AirNav Indonesia.",
+  "lang": "id",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0B2545",
+  "theme_color": "#0B2545",
+  "categories": ["business", "productivity", "utilities"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Scan QR Alat",
+      "short_name": "Scan QR",
+      "description": "Scan QR Code peralatan di lokasi site",
+      "url": "/qr-labels",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Riwayat Pemeliharaan",
+      "short_name": "Pemeliharaan",
+      "description": "Catat & pantau log pemeliharaan atau perbaikan",
+      "url": "/maintenance",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Jadwal PM Berkala",
+      "short_name": "Jadwal PM",
+      "description": "Lihat jadwal preventive maintenance jatuh tempo",
+      "url": "/schedules",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}
