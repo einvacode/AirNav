@@ -8,7 +8,7 @@ import {
   CalendarClock,
   QrCode,
   FileBarChart2,
-  CloudUpload,
+  HardDrive,
   Building2,
   Users,
   LogOut,
@@ -40,7 +40,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
     { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
     ...(isHq || isBranchAdmin ? [{ to: '/branches', label: 'Cabang / Lokasi', icon: Building2 }] : []),
-    ...(isHqAdmin ? [{ to: '/backup', label: 'Backup & Sync GitHub', icon: CloudUpload }] : []),
+    ...(isHqAdmin ? [{ to: '/backup', label: 'Backup & Update', icon: HardDrive }] : []),
     { to: '/settings', label: 'Pengguna & Profil', icon: Users },
   ];
 
