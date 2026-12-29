@@ -39,6 +39,7 @@ interface BackupStatus {
   local_backups: { filename: string; size: number; created_at: string }[];
   github: {
     repo: string;
+    default_repo?: string;
     branch: string;
     data_path: string;
     has_token: boolean;
@@ -47,6 +48,7 @@ interface BackupStatus {
     last_pull_at: string | null;
     last_code_push_at: string | null;
     last_code_pull_at: string | null;
+    last_code_commit?: string | null;
   };
 }
 
@@ -106,6 +108,17 @@ export function BackupSyncPage() {
   const [updateJob, setUpdateJob] = useState<UpdateJobStatus | null>(null);
   const [waitingReconnect, setWaitingReconnect] = useState(false);
   const [prevBootId, setPrevBootId] = useState<string>('');
+  const [updateCheck, setUpdateCheck] = useState<{
+    repo: string;
+    branch: string;
+    short_sha: string;
+    message: string;
+    date: string | null;
+    author: string;
+    html_url: string;
+    current_sha: string | null;
+    has_update: boolean;
+  } | null>(null);
 
   // Local restore upload
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
@@ -356,13 +369,38 @@ export function BackupSyncPage() {
     }
   };
 
+  const handleCheckUpdateGh = async () => {
+    setBusy('gh-check-update');
+    setErr('');
+    try {
+      const activeRepo = ghRepo.trim() || status.github.repo || 'einvacode/AirNav';
+      const activeBranch = ghBranch.trim() || status.github.branch || 'main';
+      const res = await api.get<any>(
+        `/backup/github/check-update?repo=${encodeURIComponent(activeRepo)}&branch=${encodeURIComponent(activeBranch)}`
+      );
+      setUpdateCheck(res);
+      flash(
+        res.has_update
+          ? `Versi terbaru ditemukan di ${res.repo} (${res.short_sha}): "${res.message}". Siap 1-klik update!`
+          : `Aplikasi sudah berada di versi terbaru (${res.short_sha} — "${res.message}").`
+      );
+    } catch (e: any) {
+      flash(e.message, true);
+    } finally {
+      setBusy('');
+    }
+  };
+
   const handlePullCodeGh = async () => {
+    const activeRepo = ghRepo.trim() || status.github.repo || 'einvacode/AirNav';
+    const activeBranch = ghBranch.trim() || status.github.branch || 'main';
     if (
       !confirm(
-        `Tarik update kode aplikasi terbaru dari GitHub (${status.github.repo} @ ${status.github.branch})?\n\n` +
+        `Update aplikasi SIPAL AirNav langsung dari GitHub (${activeRepo} @ ${activeBranch})?\n\n` +
+          `• Tidak perlu token untuk repository Public.\n` +
           `• Database lokal (data/), uploads/, dan .env TIDAK akan tertimpa.\n` +
           `• npm install hanya dijalankan otomatis jika package.json berubah (timeout aman anti-stuck).\n` +
-          (autoRestart ? `• Layanan server akan otomatis restart setelah selesai & browser reload otomatis.` : '')
+          (autoRestart ? `• Layanan server akan otomatis restart & browser reload setelah selesai.` : '')
       )
     ) {
       return;
@@ -372,6 +410,8 @@ export function BackupSyncPage() {
     setErr('');
     try {
       const res = await api.post<{ started: boolean; message: string; job: UpdateJobStatus }>('/backup/github/pull-code', {
+        repo: activeRepo,
+        branch: activeBranch,
         run_build: autoBuild,
         auto_restart: autoRestart,
         force_npm_install: forceNpmInstall,
@@ -487,6 +527,117 @@ export function BackupSyncPage() {
         </div>
       )}
 
+      {/* Quick 1-Click Public GitHub App Update Banner (Tanpa Perlu Token / Private Repo) */}
+      <div className="rounded-2xl border border-teal-200 bg-gradient-to-r from-teal-50 via-white to-sky-50 p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="rounded-xl bg-teal-600 p-2.5 text-white shadow-xs">
+              <CloudDownload className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-extrabold text-slate-900">Update Aplikasi 1-Klik (Langsung dari GitHub)</h2>
+                <span className="rounded-full bg-teal-100 px-2.5 py-0.5 font-mono text-[11px] font-bold text-teal-800">
+                  {ghRepo || status.github.repo || 'einvacode/AirNav'} @ {ghBranch || status.github.branch || 'main'}
+                </span>
+                {!status.github.has_token && (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                    Public • Tanpa Token
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600">
+                Tinggal klik <strong>Update Aplikasi Sekarang</strong> — otomatis backup DB, unduh kode terbaru, cek <code>npm</code>, build, dan restart server otomatis tanpa ribet.
+              </p>
+              {updateCheck && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
+                  <span
+                    className={`rounded-md px-2 py-0.5 font-bold ${
+                      updateCheck.has_update ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
+                    {updateCheck.has_update ? 'Update Tersedia' : 'Sudah Versi Terbaru'}
+                  </span>
+                  <a
+                    href={updateCheck.html_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-mono font-bold text-sky-700 hover:underline"
+                  >
+                    {updateCheck.short_sha} <ExternalLink className="h-3 w-3" />
+                  </a>
+                  <span className="text-slate-700">{updateCheck.message}</span>
+                  {updateCheck.date && <span className="text-slate-400">({formatDateTime(updateCheck.date)})</span>}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={Boolean(busy) || waitingReconnect || updateJob?.status === 'running'}
+              onClick={handleCheckUpdateGh}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy === 'gh-check-update' ? 'animate-spin' : ''}`} />
+              Cek Update
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(busy) || waitingReconnect || updateJob?.status === 'running'}
+              onClick={handlePullCodeGh}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-xs hover:bg-teal-700 disabled:opacity-50"
+            >
+              <CloudDownload
+                className={`h-4 w-4 ${busy === 'gh-pull-code' || updateJob?.status === 'running' || waitingReconnect ? 'animate-bounce' : ''}`}
+              />
+              {waitingReconnect
+                ? 'Restarting Server...'
+                : updateJob?.status === 'running'
+                  ? `Memperbarui (${updateJob.progress}%)...`
+                  : 'Update Aplikasi Sekarang'}
+            </button>
+          </div>
+        </div>
+
+        {/* Live Progress & Terminal Log right inside the top 1-Click Card when active */}
+        {(waitingReconnect || (updateJob && updateJob.status !== 'idle')) && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-950 p-3.5 text-slate-100">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-bold">
+                <Terminal className="h-3.5 w-3.5 text-sky-400" />
+                <span>
+                  {waitingReconnect
+                    ? 'Menunggu server selesai restart & aktif kembali...'
+                    : updateJob?.step_label || updateJob?.message || 'Status Update'}
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-sky-300">
+                {waitingReconnect ? '99%' : `${updateJob?.progress ?? 0}%`}
+              </span>
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className={`h-full transition-all duration-500 ${
+                  updateJob?.status === 'error'
+                    ? 'bg-rose-500'
+                    : updateJob?.status === 'done'
+                      ? 'bg-emerald-500'
+                      : 'bg-sky-400'
+                }`}
+                style={{ width: `${waitingReconnect ? 99 : (updateJob?.progress ?? 0)}%` }}
+              />
+            </div>
+            {updateJob && updateJob.logs.length > 0 && (
+              <pre className="mt-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-slate-300">
+                {updateJob.logs.slice(-25).join('\n')}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Database Summary Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
         {[
@@ -513,16 +664,16 @@ export function BackupSyncPage() {
               <GitBranch className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-900">Koneksi Repository GitHub Anda</h2>
+              <h2 className="text-base font-bold text-slate-900">Pengaturan Repository GitHub (Opsional untuk Push / Private)</h2>
               <p className="text-xs text-slate-500">
-                Disarankan menggunakan repository <strong>Private</strong> agar data operasional AirNav tetap terlindungi.
+                Untuk <strong>Update Aplikasi dari repo Public</strong> (seperti <code>einvacode/AirNav</code>), <strong>tidak perlu mengisi Token</strong>. Token hanya diperlukan jika ingin Push data/kode ke GitHub atau memakai repo Private.
               </p>
             </div>
           </div>
-          {status.github.has_token && status.github.repo && (
+          {status.github.repo && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-700 ring-1 ring-emerald-200">
               <ShieldCheck className="h-3.5 w-3.5" />
-              Terkonfigurasi ({status.github.repo})
+              {status.github.has_token ? `Terhubung + Token (${status.github.repo})` : `Public Siap Update (${status.github.repo})`}
             </span>
           )}
         </div>
@@ -557,7 +708,7 @@ export function BackupSyncPage() {
           </div>
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">
-              GitHub Token (PAT){' '}
+              GitHub Token <span className="font-normal text-slate-400">(Opsional)</span>{' '}
               {status.github.has_token && (
                 <span className="font-mono text-[10px] font-normal text-emerald-700">
                   ({status.github.token_preview})
@@ -568,7 +719,7 @@ export function BackupSyncPage() {
               type="password"
               value={ghToken}
               onChange={(e) => setGhToken(e.target.value)}
-              placeholder={status.github.has_token ? 'Kosongkan jika tidak ganti token' : 'ghp_xxxxxxxxxxxx'}
+              placeholder={status.github.has_token ? 'Kosongkan jika tidak ganti token' : 'Kosongkan untuk repo Public'}
               className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs focus:border-sky-500 focus:bg-white focus:outline-none"
             />
           </div>
@@ -916,9 +1067,7 @@ export function BackupSyncPage() {
                   disabled={
                     Boolean(busy) ||
                     waitingReconnect ||
-                    updateJob?.status === 'running' ||
-                    !status.github.repo ||
-                    !status.github.has_token
+                    updateJob?.status === 'running'
                   }
                   onClick={handlePullCodeGh}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"

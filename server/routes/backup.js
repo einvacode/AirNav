@@ -23,6 +23,8 @@ const ROOT_DIR = path.resolve(__dirname, '..', '..');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 const DB_PATH = path.join(DATA_DIR, 'airnav.db');
+const DEFAULT_PUBLIC_REPO = 'einvacode/AirNav';
+const DEFAULT_BRANCH = 'main';
 
 fs.mkdirSync(BACKUPS_DIR, { recursive: true });
 
@@ -346,8 +348,9 @@ router.get('/status', requireAuth, requireRole('hq_admin'), (req, res) => {
     },
     local_backups: backups,
     github: {
-      repo: s.github_repo || '',
-      branch: s.github_branch || 'main',
+      repo: s.github_repo || DEFAULT_PUBLIC_REPO,
+      default_repo: DEFAULT_PUBLIC_REPO,
+      branch: s.github_branch || DEFAULT_BRANCH,
       data_path: s.github_data_path || 'backups/sipal-airnav-latest.json',
       has_token: Boolean(s.github_token),
       token_preview: maskToken(s.github_token || ''),
@@ -355,6 +358,7 @@ router.get('/status', requireAuth, requireRole('hq_admin'), (req, res) => {
       last_pull_at: s.last_github_pull_at || null,
       last_code_push_at: s.last_github_code_push_at || null,
       last_code_pull_at: s.last_github_code_pull_at || null,
+      last_code_commit: s.last_github_code_commit || null,
     },
   });
 });
@@ -467,15 +471,14 @@ router.put('/github/config', requireAuth, requireRole('hq_admin'), (req, res) =>
   }
 });
 
-// POST /api/backup/github/test
+// POST /api/backup/github/test (mendukung Public Repo tanpa Token maupun Private Repo dengan Token)
 router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
-    const repoStr = req.body?.repo || s.github_repo;
-    const token = req.body?.token || s.github_token;
-    const branch = req.body?.branch || s.github_branch || 'main';
+    const repoStr = req.body?.repo || s.github_repo || DEFAULT_PUBLIC_REPO;
+    const token = req.body?.token || s.github_token || '';
+    const branch = req.body?.branch || s.github_branch || DEFAULT_BRANCH;
     if (!repoStr) return res.status(400).json({ error: 'Repository GitHub belum diisi.' });
-    if (!token) return res.status(400).json({ error: 'Personal Access Token (PAT) GitHub belum diisi.' });
 
     const { owner, repo, full } = parseRepo(repoStr);
     const repoInfo = await ghFetch(`/repos/${owner}/${repo}`, token);
@@ -489,15 +492,52 @@ router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, re
     res.json({
       ok: true,
       repo: full,
-      private: repoInfo.private,
+      private: Boolean(repoInfo.private),
       default_branch: repoInfo.default_branch,
       branch_checked: branch,
       branch_exists: branchExists,
       permissions: repoInfo.permissions || {},
-      message: `Terhubung ke GitHub (${full}, ${repoInfo.private ? 'Private' : 'Public'}).`,
+      message: token
+        ? `Terhubung ke GitHub (${full}, ${repoInfo.private ? 'Private' : 'Public'}).`
+        : `Terhubung ke GitHub Public (${full}) tanpa token — siap 1-klik update aplikasi!`,
     });
   } catch (err) {
-    res.status(400).json({ error: `Gagal terhubung ke GitHub: ${err.message}` });
+    res.status(400).json({
+      error: `Gagal terhubung ke GitHub: ${err.message}${
+        !req.body?.token ? ' (Jika repo bersifat Private, isi GitHub Token terlebih dahulu.)' : ''
+      }`,
+    });
+  }
+});
+
+// GET /api/backup/github/check-update (Cek versi/commit terbaru di GitHub — tanpa perlu token untuk Public Repo!)
+router.get('/github/check-update', requireAuth, requireRole('hq_admin'), async (req, res) => {
+  try {
+    const s = getSettingsMap();
+    const repoStr = String(req.query.repo || s.github_repo || DEFAULT_PUBLIC_REPO).trim();
+    const branch = String(req.query.branch || s.github_branch || DEFAULT_BRANCH).trim();
+    const token = s.github_token || '';
+    const { owner, repo, full } = parseRepo(repoStr);
+
+    const commit = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token);
+    const latestSha = String(commit?.sha || '');
+    const currentSha = s.last_github_code_commit || '';
+
+    res.json({
+      ok: true,
+      repo: full,
+      branch,
+      latest_sha: latestSha,
+      short_sha: latestSha.slice(0, 7),
+      message: String(commit?.commit?.message || '').split('\n')[0],
+      date: commit?.commit?.author?.date || commit?.commit?.committer?.date || null,
+      author: commit?.commit?.author?.name || '',
+      html_url: commit?.html_url || `https://github.com/${full}`,
+      current_sha: currentSha ? currentSha.slice(0, 7) : null,
+      has_update: !currentSha || currentSha !== latestSha,
+    });
+  } catch (err) {
+    res.status(400).json({ error: `Gagal mengecek update dari GitHub: ${err.message}` });
   }
 });
 
@@ -880,23 +920,46 @@ async function runCodeUpdateJob({ owner, repo, branch, token, repoFull, userName
     updateJob.safety_backup = safety.filename;
     pushUpdateLog(`Safety backup tersimpan: ${safety.filename}`);
 
-    // 2. Download zipball from GitHub with strict 90s timeout
+    // 2. Download zipball from GitHub with strict 90s timeout (mendukung Public Repo tanpa Token!)
     updateJob.step = 'download';
     updateJob.step_label = `Mengunduh source code terbaru dari GitHub (${repoFull} @ ${branch})...`;
     updateJob.progress = 25;
-    pushUpdateLog(`Mengunduh arsip dari github.com/${repoFull} (${branch})...`);
 
-    const zipRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(branch)}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'SIPAL-AirNav-App/1.0',
-      },
+    let latestCommitSha = '';
+    try {
+      const cInfo = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token || '');
+      latestCommitSha = String(cInfo?.sha || '');
+      if (latestCommitSha) {
+        pushUpdateLog(`Versi terbaru di GitHub: ${latestCommitSha.slice(0, 7)} — ${String(cInfo?.commit?.message || '').split('\n')[0].slice(0, 90)}`);
+      }
+    } catch {
+      // Optional metadata lookup; proceed directly to archive download
+    }
+
+    const downloadUrl = token
+      ? `https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(branch)}`
+      : `https://github.com/${owner}/${repo}/archive/refs/heads/${encodeURIComponent(branch)}.zip`;
+    const downloadHeaders = token
+      ? {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'SIPAL-AirNav-App/1.0',
+        }
+      : { 'User-Agent': 'SIPAL-AirNav-App/1.0' };
+
+    pushUpdateLog(`Mengunduh arsip ${token ? '(autentikasi token)' : '(Public GitHub, tanpa token)'} dari ${repoFull} (${branch})...`);
+
+    const zipRes = await fetch(downloadUrl, {
+      headers: downloadHeaders,
       redirect: 'follow',
       signal: AbortSignal.timeout(90_000),
     });
     if (!zipRes.ok) {
-      throw new Error(`Gagal mengunduh kode dari GitHub (HTTP ${zipRes.status}).`);
+      throw new Error(
+        `Gagal mengunduh kode dari GitHub (HTTP ${zipRes.status}).${
+          !token && zipRes.status === 404 ? ' Pastikan repository bersifat Public dan nama branch benar.' : ''
+        }`
+      );
     }
 
     const zipPath = path.join(tmpDir, 'repo.zip');
@@ -1017,6 +1080,9 @@ async function runCodeUpdateJob({ owner, repo, branch, token, repoFull, userName
 
     const nowIso = new Date().toISOString();
     setSetting('last_github_code_pull_at', nowIso);
+    if (latestCommitSha) {
+      setSetting('last_github_code_commit', latestCommitSha);
+    }
 
     // 7. Auto-restart server cleanly so new backend code takes effect immediately!
     if (autoRestart && gracefulRestartHandler) {
@@ -1074,11 +1140,12 @@ router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (re
     }
 
     const s = getSettingsMap();
-    if (!s.github_repo || !s.github_token) {
-      return res.status(400).json({ error: 'Lengkapi Repository dan Token GitHub terlebih dahulu.' });
-    }
-    const { owner, repo, full } = parseRepo(s.github_repo);
-    const branch = s.github_branch || 'main';
+    const repoInput = String(req.body?.repo || s.github_repo || DEFAULT_PUBLIC_REPO).trim();
+    const branch = String(req.body?.branch || s.github_branch || DEFAULT_BRANCH).trim();
+    const { owner, repo, full } = parseRepo(repoInput);
+    const token = s.github_token || ''; // Opsional! Public repo langsung jalan tanpa token
+    if (req.body?.repo) setSetting('github_repo', full);
+    if (req.body?.branch) setSetting('github_branch', branch);
     const runBuild = req.body?.run_build !== false;
     const forceNpmInstall = Boolean(req.body?.force_npm_install);
     const autoRestart = req.body?.auto_restart !== false;
@@ -1108,7 +1175,7 @@ router.post('/github/pull-code', requireAuth, requireRole('hq_admin'), async (re
         owner,
         repo,
         branch,
-        token: s.github_token,
+        token,
         repoFull: full,
         userName: req.user.full_name,
         runBuild,
