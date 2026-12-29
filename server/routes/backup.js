@@ -198,6 +198,67 @@ function restoreFromSnapshotObject(snapshot, performedBy = 'Admin') {
   };
 }
 
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'");
+}
+
+// Cek commit terbaru Public Repo langsung lewat Atom feed github.com (BEBAS API rate limit 60/jam!)
+async function fetchPublicLatestCommit(owner, repo, branch) {
+  const url = `https://github.com/${owner}/${repo}/commits/${encodeURIComponent(branch)}.atom`;
+  const res = await fetch(url, {
+    headers: {
+      Accept: 'application/atom+xml, application/xml, text/xml',
+      'User-Agent': 'SIPAL-AirNav-App/1.0',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (res.status === 404) {
+    throw new Error(`Repository "${owner}/${repo}" atau branch "${branch}" tidak ditemukan (pastikan repo Public).`);
+  }
+  if (!res.ok) {
+    throw new Error(`Gagal mengakses GitHub (${res.status}).`);
+  }
+  const xml = await res.text();
+  const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i);
+  if (!entryMatch) {
+    return {
+      sha: '',
+      short_sha: '',
+      message: 'Belum ada commit di branch ini.',
+      date: null,
+      author: '',
+      html_url: `https://github.com/${owner}/${repo}`,
+      empty: true,
+    };
+  }
+  const entry = entryMatch[1];
+  const shaMatch = entry.match(/Commit\/([0-9a-f]{7,40})/i) || entry.match(/\/commit\/([0-9a-f]{7,40})/i);
+  const titleMatch = entry.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const dateMatch = entry.match(/<updated>([\s\S]*?)<\/updated>/i);
+  const authorMatch = entry.match(/<author>[\s\S]*?<name>([\s\S]*?)<\/name>/i);
+
+  const sha = shaMatch ? shaMatch[1] : '';
+  const message = decodeXmlEntities((titleMatch ? titleMatch[1] : '').trim()).split('\n')[0].trim();
+  const date = dateMatch ? dateMatch[1].trim() : null;
+  const author = decodeXmlEntities((authorMatch ? authorMatch[1] : '').trim());
+
+  return {
+    sha,
+    short_sha: sha.slice(0, 7),
+    message: message || 'Update terbaru',
+    date,
+    author,
+    html_url: sha ? `https://github.com/${owner}/${repo}/commit/${sha}` : `https://github.com/${owner}/${repo}`,
+    empty: false,
+  };
+}
+
 // ==================== GITHUB API HELPERS ====================
 
 async function ghFetch(apiPath, token, options = {}) {
@@ -471,7 +532,7 @@ router.put('/github/config', requireAuth, requireRole('hq_admin'), (req, res) =>
   }
 });
 
-// POST /api/backup/github/test (mendukung Public Repo tanpa Token maupun Private Repo dengan Token)
+// POST /api/backup/github/test (mendukung Public Repo tanpa Token bebas rate-limit, maupun Private Repo dengan Token)
 router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
@@ -481,6 +542,22 @@ router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, re
     if (!repoStr) return res.status(400).json({ error: 'Repository GitHub belum diisi.' });
 
     const { owner, repo, full } = parseRepo(repoStr);
+
+    if (!token) {
+      // Public Repo: cek langsung via Atom feed github.com agar BEBAS rate-limit api.github.com!
+      const latest = await fetchPublicLatestCommit(owner, repo, branch);
+      return res.json({
+        ok: true,
+        repo: full,
+        private: false,
+        default_branch: branch,
+        branch_checked: branch,
+        branch_exists: true,
+        latest_commit: latest.short_sha || null,
+        message: `Terhubung ke GitHub Public (${full}) tanpa token — siap 1-klik update${latest.short_sha ? ` (commit: ${latest.short_sha})` : ''}!`,
+      });
+    }
+
     const repoInfo = await ghFetch(`/repos/${owner}/${repo}`, token);
     let branchExists = true;
     try {
@@ -497,9 +574,7 @@ router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, re
       branch_checked: branch,
       branch_exists: branchExists,
       permissions: repoInfo.permissions || {},
-      message: token
-        ? `Terhubung ke GitHub (${full}, ${repoInfo.private ? 'Private' : 'Public'}).`
-        : `Terhubung ke GitHub Public (${full}) tanpa token — siap 1-klik update aplikasi!`,
+      message: `Terhubung ke GitHub (${full}, ${repoInfo.private ? 'Private' : 'Public'}).`,
     });
   } catch (err) {
     res.status(400).json({
@@ -510,7 +585,7 @@ router.post('/github/test', requireAuth, requireRole('hq_admin'), async (req, re
   }
 });
 
-// GET /api/backup/github/check-update (Cek versi/commit terbaru di GitHub — tanpa perlu token untuk Public Repo!)
+// GET /api/backup/github/check-update (Cek versi/commit terbaru — Public Repo pakai Atom feed bebas rate-limit!)
 router.get('/github/check-update', requireAuth, requireRole('hq_admin'), async (req, res) => {
   try {
     const s = getSettingsMap();
@@ -518,23 +593,44 @@ router.get('/github/check-update', requireAuth, requireRole('hq_admin'), async (
     const branch = String(req.query.branch || s.github_branch || DEFAULT_BRANCH).trim();
     const token = s.github_token || '';
     const { owner, repo, full } = parseRepo(repoStr);
-
-    const commit = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token);
-    const latestSha = String(commit?.sha || '');
     const currentSha = s.last_github_code_commit || '';
+
+    let latest = null;
+    if (token) {
+      try {
+        const commit = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token);
+        const latestSha = String(commit?.sha || '');
+        latest = {
+          sha: latestSha,
+          short_sha: latestSha.slice(0, 7),
+          message: String(commit?.commit?.message || '').split('\n')[0],
+          date: commit?.commit?.author?.date || commit?.commit?.committer?.date || null,
+          author: commit?.commit?.author?.name || '',
+          html_url: commit?.html_url || `https://github.com/${full}`,
+        };
+      } catch (apiErr) {
+        // Fallback otomatis ke Atom feed bila API terkena rate limit
+        latest = await fetchPublicLatestCommit(owner, repo, branch).catch(() => {
+          throw apiErr;
+        });
+      }
+    } else {
+      // Tanpa Token (Public Repo): langsung pakai Atom feed github.com (0 API rate limit!)
+      latest = await fetchPublicLatestCommit(owner, repo, branch);
+    }
 
     res.json({
       ok: true,
       repo: full,
       branch,
-      latest_sha: latestSha,
-      short_sha: latestSha.slice(0, 7),
-      message: String(commit?.commit?.message || '').split('\n')[0],
-      date: commit?.commit?.author?.date || commit?.commit?.committer?.date || null,
-      author: commit?.commit?.author?.name || '',
-      html_url: commit?.html_url || `https://github.com/${full}`,
+      latest_sha: latest.sha,
+      short_sha: latest.short_sha,
+      message: latest.message,
+      date: latest.date,
+      author: latest.author,
+      html_url: latest.html_url,
       current_sha: currentSha ? currentSha.slice(0, 7) : null,
-      has_update: !currentSha || currentSha !== latestSha,
+      has_update: !currentSha || (Boolean(latest.sha) && currentSha !== latest.sha),
     });
   } catch (err) {
     res.status(400).json({ error: `Gagal mengecek update dari GitHub: ${err.message}` });
@@ -927,10 +1023,18 @@ async function runCodeUpdateJob({ owner, repo, branch, token, repoFull, userName
 
     let latestCommitSha = '';
     try {
-      const cInfo = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token || '');
-      latestCommitSha = String(cInfo?.sha || '');
-      if (latestCommitSha) {
-        pushUpdateLog(`Versi terbaru di GitHub: ${latestCommitSha.slice(0, 7)} — ${String(cInfo?.commit?.message || '').split('\n')[0].slice(0, 90)}`);
+      if (token) {
+        const cInfo = await ghFetch(`/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`, token);
+        latestCommitSha = String(cInfo?.sha || '');
+        if (latestCommitSha) {
+          pushUpdateLog(`Versi terbaru di GitHub: ${latestCommitSha.slice(0, 7)} — ${String(cInfo?.commit?.message || '').split('\n')[0].slice(0, 90)}`);
+        }
+      } else {
+        const pub = await fetchPublicLatestCommit(owner, repo, branch);
+        latestCommitSha = pub.sha || '';
+        if (latestCommitSha) {
+          pushUpdateLog(`Versi terbaru di GitHub: ${pub.short_sha} — ${pub.message.slice(0, 90)}`);
+        }
       }
     } catch {
       // Optional metadata lookup; proceed directly to archive download
