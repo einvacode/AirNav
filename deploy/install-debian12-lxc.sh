@@ -12,7 +12,7 @@ set -euo pipefail
 
 APP_DIR="/opt/sipal-airnav"
 APP_USER="sipal"
-GITHUB_REPO="${GITHUB_REPO:-}"
+GITHUB_REPO="${GITHUB_REPO:-einvacode/AirNav}"
 GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 TMP_DL_DIR=""
@@ -37,8 +37,6 @@ fi
 SRC_DIR=""
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/../package.json" ]]; then
   SRC_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-elif [[ -f "$PWD/package.json" && -f "$PWD/deploy/sipal-airnav.service" ]]; then
-  SRC_DIR="$PWD"
 fi
 
 echo "==> [1/7] Update paket sistem & install dependensi dasar (Debian 12)..."
