@@ -10,6 +10,7 @@ import {
   History,
   FileText,
   FileSpreadsheet,
+  Upload,
   Edit2,
   Trash2,
   Search,
@@ -30,6 +31,7 @@ import {
 } from '../lib/constants';
 import { exportPartsReportPdf } from '../lib/pdfExport';
 import { Modal } from '../components/Modal';
+import { ImportExcelModal } from '../components/ImportExcelModal';
 import { Pagination } from '../components/Pagination';
 import { EquipmentPicker } from '../components/EquipmentPicker';
 
@@ -122,6 +124,7 @@ export function PartsPage() {
   });
 
   const [stockForm, setStockForm] = useState({ movement_type: 'IN', quantity: '1', notes: '' });
+  const [importOpen, setImportOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -415,6 +418,13 @@ export function PartsPage() {
           </button>
           {canEdit && (
             <>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100"
+              >
+                <Upload className="h-3.5 w-3.5 text-sky-700" /> Import Excel
+              </button>
               <button
                 type="button"
                 onClick={() => setRepModal(true)}
@@ -1443,6 +1453,16 @@ export function PartsPage() {
           )}
         </div>
       </Modal>
+
+      <ImportExcelModal
+        open={importOpen}
+        entity="spare_parts"
+        onClose={() => setImportOpen(false)}
+        onImported={() => {
+          setTab('inventory');
+          loadActiveTab();
+        }}
+      />
     </div>
   );
 }

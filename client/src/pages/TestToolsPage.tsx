@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Gauge,
   Plus,
+  Upload,
   Search,
   CheckCircle2,
   AlertTriangle,
@@ -16,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import type { TestEquipment, ToolCategory } from '../types';
 import { formatDate } from '../lib/constants';
 import { Modal } from '../components/Modal';
+import { ImportExcelModal } from '../components/ImportExcelModal';
 
 interface ToolsResponse {
   items: TestEquipment[];
@@ -58,6 +60,7 @@ export function TestToolsPage() {
 
   // Create / Edit Modal
   const [formOpen, setFormOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState<TestEquipment | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({
@@ -226,13 +229,22 @@ export function TestToolsPage() {
           </p>
         </div>
         {canEdit && (
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-4 py-2 text-xs font-bold text-white hover:bg-[#134074]"
-          >
-            <Plus className="h-4 w-4" /> Tambah Alat Ukur
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-bold text-sky-800 hover:bg-sky-100"
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-700" /> Import Excel
+            </button>
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-4 py-2 text-xs font-bold text-white hover:bg-[#134074]"
+            >
+              <Plus className="h-4 w-4" /> Tambah Alat Ukur
+            </button>
+          </div>
         )}
       </div>
 
@@ -630,6 +642,8 @@ export function TestToolsPage() {
           </div>
         </form>
       </Modal>
+
+      <ImportExcelModal open={importOpen} entity="test_equipment" onClose={() => setImportOpen(false)} onImported={() => load()} />
     </div>
   );
 }

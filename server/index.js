@@ -23,6 +23,7 @@ import toolsRoutes from './routes/tools.js';
 import amoRoutes from './routes/amo.js';
 import operationsRoutes from './routes/operations.js';
 import logisticsRoutes from './routes/logistics.js';
+import importsRoutes from './routes/imports.js';
 
 const BOOT_ID = crypto.randomBytes(6).toString('hex');
 const STARTED_AT = new Date().toISOString();
@@ -102,6 +103,7 @@ app.use('/api/tools', toolsRoutes);
 app.use('/api/amo', amoRoutes);
 app.use('/api/operations', operationsRoutes);
 app.use('/api/logistics', logisticsRoutes);
+app.use('/api/imports', importsRoutes);
 
 // Serve built frontend in production / LAN mode (with PWA-safe cache headers)
 if (fs.existsSync(CLIENT_DIST)) {

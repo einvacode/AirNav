@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CalendarClock, Gauge, Play, Plus, AlertTriangle, Clock, Trash2, Search } from 'lucide-react';
+import { CalendarClock, Gauge, Play, Plus, Upload, AlertTriangle, Clock, Trash2, Search } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { FrequencyType, PaginatedResponse, PartReplacement, PmSchedule, SparePart } from '../types';
 import { CategoryBadge } from '../components/Badges';
 import { formatDate, formatLifeDays, FREQ_LABELS } from '../lib/constants';
 import { Modal } from '../components/Modal';
+import { ImportExcelModal } from '../components/ImportExcelModal';
 import { Pagination } from '../components/Pagination';
 import { EquipmentPicker } from '../components/EquipmentPicker';
 import {
@@ -36,6 +37,7 @@ export function SchedulesPage() {
   const [loading, setLoading] = useState(true);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [execSchedule, setExecSchedule] = useState<PmSchedule | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -178,13 +180,22 @@ export function SchedulesPage() {
           </p>
         </div>
         {canEdit && (
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
-          >
-            <Plus className="h-3.5 w-3.5" /> Buat Jadwal PM
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-bold text-sky-800 hover:bg-sky-100"
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-700" /> Import Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#134074]"
+            >
+              <Plus className="h-3.5 w-3.5" /> Buat Jadwal PM
+            </button>
+          </div>
         )}
       </div>
 
@@ -591,6 +602,8 @@ export function SchedulesPage() {
           </div>
         </form>
       </Modal>
+
+      <ImportExcelModal open={importOpen} entity="pm_schedules" onClose={() => setImportOpen(false)} onImported={() => load()} />
     </div>
   );
 }

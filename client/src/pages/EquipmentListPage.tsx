@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Plus, Search, Download, QrCode, Eye, Edit2, Trash2, Wrench, Cpu } from 'lucide-react';
+import { Plus, Search, Download, Upload, QrCode, Eye, Edit2, Trash2, Wrench, Cpu } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { Equipment, PaginatedResponse } from '../types';
 import { CategoryBadge, StatusBadge } from '../components/Badges';
 import { calcAgeString, formatDate } from '../lib/constants';
 import { EquipmentFormModal } from '../components/EquipmentFormModal';
+import { ImportExcelModal } from '../components/ImportExcelModal';
 import { Pagination } from '../components/Pagination';
 
 export function EquipmentListPage() {
@@ -25,6 +26,7 @@ export function EquipmentListPage() {
   const [category, setCategory] = useState(searchParams.get('category') || 'ALL');
   const [status, setStatus] = useState('ALL');
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [editing, setEditing] = useState<Equipment | null>(null);
 
   useEffect(() => {
@@ -100,16 +102,25 @@ export function EquipmentListPage() {
             <QrCode className="h-3.5 w-3.5 text-sky-600" /> Label QR
           </Link>
           {canEdit && (
-            <button
-              type="button"
-              onClick={() => {
-                setEditing(null);
-                setModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#134074]"
-            >
-              <Plus className="h-3.5 w-3.5" /> Tambah Alat
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-800 hover:bg-sky-100"
+              >
+                <Upload className="h-3.5 w-3.5 text-sky-700" /> Import Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditing(null);
+                  setModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B2545] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-[#134074]"
+              >
+                <Plus className="h-3.5 w-3.5" /> Tambah Alat
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -323,6 +334,7 @@ export function EquipmentListPage() {
       </div>
 
       <EquipmentFormModal open={modalOpen} onClose={() => setModalOpen(false)} editing={editing} onSaved={() => load()} />
+      <ImportExcelModal open={importOpen} entity="equipment" onClose={() => setImportOpen(false)} onImported={() => load()} />
     </div>
   );
 }
