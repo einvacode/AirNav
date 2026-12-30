@@ -24,7 +24,9 @@ db.exec('PRAGMA foreign_keys = ON;');
 
 registerUserLoader((userId) => {
   return db
-    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active FROM users WHERE id = ?')
+    .prepare(
+      'SELECT id, username, full_name, nip, role, branch_id, unit, is_active, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth FROM users WHERE id = ?'
+    )
     .get(userId);
 });
 
@@ -203,6 +205,25 @@ export function initDatabase() {
       uploaded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      branch_code TEXT DEFAULT '',
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      username TEXT DEFAULT '',
+      user_full_name TEXT DEFAULT '',
+      user_role TEXT DEFAULT '',
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id INTEGER,
+      entity_code TEXT DEFAULT '',
+      summary TEXT NOT NULL,
+      before_json TEXT DEFAULT '',
+      after_json TEXT DEFAULT '',
+      ip_address TEXT DEFAULT ''
+    );
+
     CREATE INDEX IF NOT EXISTS idx_equipment_category ON equipment(category);
     CREATE INDEX IF NOT EXISTS idx_equipment_status ON equipment(status);
     CREATE INDEX IF NOT EXISTS idx_maint_equipment ON maintenance_logs(equipment_id);
@@ -216,6 +237,7 @@ export function initDatabase() {
   seedInitialData();
   ensureDurabilityAndAllEquipmentPm();
   ensureMultiTenantBranchesAndData();
+  ensureAmoPhase1Defaults();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -291,6 +313,24 @@ function runMigrations() {
   addColumnIfMissing('part_replacements', 'next_service_due TEXT');
   addColumnIfMissing('part_replacements', 'is_active_installed INTEGER NOT NULL DEFAULT 1');
 
+  // AMO Phase 1 — ATSEP Personnel Licensing (CASR Part 69)
+  addColumnIfMissing('users', "atsep_license_no TEXT DEFAULT ''");
+  addColumnIfMissing('users', "atsep_ratings TEXT DEFAULT ''");
+  addColumnIfMissing('users', "atsep_valid_until TEXT DEFAULT ''");
+  addColumnIfMissing('users', 'inspector_auth INTEGER NOT NULL DEFAULT 0');
+
+  // AMO Phase 1 — Work Order Release to Service (RTS) & Immutable Lock
+  addColumnIfMissing('maintenance_logs', "amo_status TEXT NOT NULL DEFAULT 'PENDING_INSPECTION'");
+  addColumnIfMissing('maintenance_logs', "rts_cert_no TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', 'technician_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('maintenance_logs', "technician_license_no TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', 'inspector_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL');
+  addColumnIfMissing('maintenance_logs', "inspector_name TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', "inspector_license_no TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', 'inspected_at TEXT');
+  addColumnIfMissing('maintenance_logs', "inspection_notes TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', 'is_locked INTEGER NOT NULL DEFAULT 0');
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_part_rep_due ON part_replacements(next_service_due);
     CREATE INDEX IF NOT EXISTS idx_part_rep_maint ON part_replacements(maintenance_id);
@@ -301,12 +341,17 @@ function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_eq_sn ON equipment(serial_number);
     CREATE INDEX IF NOT EXISTS idx_maint_eq_date ON maintenance_logs(equipment_id, start_date DESC);
     CREATE INDEX IF NOT EXISTS idx_maint_type_date ON maintenance_logs(type, start_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_maint_amo_status ON maintenance_logs(amo_status, start_date DESC);
     CREATE INDEX IF NOT EXISTS idx_pm_eq_active_due ON pm_schedules(equipment_id, is_active, next_due_date);
     CREATE INDEX IF NOT EXISTS idx_sp_cat_stock ON spare_parts(category, stock_qty, min_stock);
     CREATE INDEX IF NOT EXISTS idx_sp_branch_cat ON spare_parts(branch_id, category, stock_qty);
     CREATE INDEX IF NOT EXISTS idx_users_branch ON users(branch_id);
+    CREATE INDEX IF NOT EXISTS idx_users_atsep_valid ON users(atsep_valid_until);
     CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
     CREATE INDEX IF NOT EXISTS idx_att_maint ON attachments(maintenance_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_branch_created ON audit_logs(branch_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id);
   `);
 }
 
@@ -1117,5 +1162,115 @@ function ensureMultiTenantBranchesAndData() {
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     throw err;
+  }
+}
+
+function ensureAmoPhase1Defaults() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  // 1. Seed realistic ATSEP licenses, ratings & inspector authority (idempotent: only where license is empty)
+  const users = db.prepare('SELECT id, username, role, atsep_license_no FROM users ORDER BY id ASC').all();
+  const updUser = db.prepare(`
+    UPDATE users
+    SET atsep_license_no = ?, atsep_ratings = ?, atsep_valid_until = ?, inspector_auth = ?
+    WHERE id = ?
+  `);
+
+  const presetMap = {
+    admin:       { lic: 'ATSEP-69-HQ-0001',   ratings: 'COM,NAV,SUR,ATM,SUP', valid: fmt(540), insp: 1 },
+    pusat_mon:   { lic: 'ATSEP-69-HQ-0002',   ratings: 'COM,NAV,SUR,ATM,SUP', valid: fmt(420), insp: 1 },
+    admin_cgk:   { lic: 'ATSEP-69-WIII-0101', ratings: 'COM,NAV,SUR,ATM,SUP', valid: fmt(390), insp: 1 },
+    lead_cgk:    { lic: 'ATSEP-69-WIII-0102', ratings: 'COM,NAV,SUR,ATM',     valid: fmt(310), insp: 1 },
+    teknisi1:    { lic: 'ATSEP-69-WIII-0205', ratings: 'COM,NAV,SUP',         valid: fmt(240), insp: 0 },
+    teknisi2:    { lic: 'ATSEP-69-WIII-0208', ratings: 'SUR,ATM,SUP',         valid: fmt(35),  insp: 0 }, // H-60 reminder demo!
+    admin_sub:   { lic: 'ATSEP-69-WARR-0101', ratings: 'COM,NAV,SUR,SUP',     valid: fmt(410), insp: 1 },
+    lead_sub:    { lic: 'ATSEP-69-WARR-0102', ratings: 'COM,NAV,SUR',         valid: fmt(280), insp: 1 },
+    teknisi_sub: { lic: 'ATSEP-69-WARR-0204', ratings: 'COM,NAV,SUR',         valid: fmt(45),  insp: 0 }, // H-60 reminder demo!
+    lead_dps:    { lic: 'ATSEP-69-WADD-0101', ratings: 'COM,NAV,SUP',         valid: fmt(365), insp: 1 },
+    teknisi_dps: { lic: 'ATSEP-69-WADD-0203', ratings: 'COM,NAV,SUP',         valid: fmt(195), insp: 0 },
+    lead_upg:    { lic: 'ATSEP-69-WAAA-0101', ratings: 'COM,SUR,ATM,SUP',     valid: fmt(460), insp: 1 },
+    teknisi_upg: { lic: 'ATSEP-69-WAAA-0202', ratings: 'COM,ATM,SUP',         valid: fmt(260), insp: 0 },
+  };
+
+  for (const u of users) {
+    if (u.atsep_license_no) continue;
+    const preset = presetMap[u.username];
+    if (preset) {
+      updUser.run(preset.lic, preset.ratings, preset.valid, preset.insp, u.id);
+    } else if (u.role === 'hq_admin' || u.role === 'branch_admin' || u.role === 'branch_lead') {
+      updUser.run(`ATSEP-69-SUP-${String(u.id).padStart(4, '0')}`, 'COM,NAV,SUR,ATM,SUP', fmt(365), 1, u.id);
+    } else if (u.role === 'technician') {
+      updUser.run(`ATSEP-69-TEC-${String(u.id).padStart(4, '0')}`, 'COM,NAV,SUP', fmt(300), 0, u.id);
+    }
+  }
+
+  // 2. Initialize AMO status on historical seeded maintenance logs (idempotent: only if none are RELEASED yet)
+  const hasAnyReleased = db.prepare("SELECT COUNT(*) c FROM maintenance_logs WHERE amo_status = 'RELEASED'").get().c;
+  if (hasAnyReleased === 0) {
+    const cutoff = fmt(-6);
+    const logs = db.prepare(`
+      SELECT m.id, m.start_date, m.end_date, m.condition_after, m.supervisor_name, m.created_by,
+             e.branch_id, b.code AS branch_code
+      FROM maintenance_logs m
+      JOIN equipment e ON e.id = m.equipment_id
+      LEFT JOIN branches b ON b.id = e.branch_id
+      ORDER BY m.id ASC
+    `).all();
+
+    const adminUser = db.prepare("SELECT id, full_name, atsep_license_no FROM users WHERE role = 'hq_admin' ORDER BY id ASC LIMIT 1").get();
+    const updLog = db.prepare(`
+      UPDATE maintenance_logs
+      SET amo_status = ?, rts_cert_no = ?, technician_user_id = ?, technician_license_no = ?,
+          inspector_user_id = ?, inspector_name = ?, inspector_license_no = ?,
+          inspected_at = ?, inspection_notes = ?, is_locked = ?
+      WHERE id = ?
+    `);
+
+    for (const row of logs) {
+      const tech = row.created_by
+        ? db.prepare('SELECT id, atsep_license_no FROM users WHERE id = ?').get(row.created_by)
+        : null;
+      const techLic = tech?.atsep_license_no || '';
+      const brCode = row.branch_code || 'HQ';
+      const datePart = String(row.start_date || '').slice(0, 10);
+
+      if (!row.end_date || row.condition_after === 'FAULT') {
+        updLog.run('OPEN', '', row.created_by || null, techLic, null, '', '', null, '', 0, row.id);
+      } else if (datePart && datePart <= cutoff) {
+        const year = datePart.slice(0, 4) || String(new Date().getFullYear());
+        const certNo = `RTS-${brCode}-${year}-${String(row.id).padStart(4, '0')}`;
+        const inspUser =
+          (row.branch_id &&
+            db
+              .prepare("SELECT id, full_name, atsep_license_no FROM users WHERE branch_id = ? AND inspector_auth = 1 ORDER BY id ASC LIMIT 1")
+              .get(row.branch_id)) ||
+          adminUser;
+        updLog.run(
+          'RELEASED',
+          certNo,
+          row.created_by || null,
+          techLic,
+          inspUser?.id || null,
+          row.supervisor_name || inspUser?.full_name || 'Inspector QA',
+          inspUser?.atsep_license_no || 'ATSEP-69-HQ-0001',
+          row.end_date || row.start_date,
+          'Parameter operasional terverifikasi sesuai standar CASR 171 / ICAO Annex 10. Layak Return to Service.',
+          1,
+          row.id
+        );
+      } else {
+        updLog.run('PENDING_INSPECTION', '', row.created_by || null, techLic, null, '', '', null, '', 0, row.id);
+      }
+    }
+  }
+
+  // 3. Seed baseline audit log entry if empty
+  const auditCount = db.prepare('SELECT COUNT(*) c FROM audit_logs').get().c;
+  if (auditCount === 0) {
+    db.prepare(`
+      INSERT INTO audit_logs (branch_id, branch_code, user_id, username, user_full_name, user_role, action, entity_type, entity_code, summary)
+      VALUES (NULL, 'HQ', 1, 'admin', 'Ir. Budi Santoso, M.T.', 'hq_admin', 'SYSTEM_INIT', 'amo', 'AMO-P1', 'Aktivasi Standar Audit AMO Tahap 1 (RTS Release, Lisensi ATSEP CASR 69, Immutable Audit Trail).')
+    `).run();
   }
 }

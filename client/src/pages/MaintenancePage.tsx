@@ -1,12 +1,26 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Plus, Search, FileText, FileSpreadsheet, Trash2, Cpu, ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  Plus,
+  Search,
+  FileText,
+  FileSpreadsheet,
+  Trash2,
+  Cpu,
+  ChevronDown,
+  ChevronRight,
+  ShieldCheck,
+  Lock,
+  Award,
+  XCircle,
+  AlertTriangle,
+} from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { MaintenanceLog, PaginatedResponse, SparePart } from '../types';
+import type { AmoStatus, MaintenanceLog, PaginatedResponse, SparePart } from '../types';
 import { CategoryBadge, MaintTypeBadge, StatusBadge } from '../components/Badges';
-import { formatCurrency, formatDateTime } from '../lib/constants';
-import { exportMaintenanceReportPdf } from '../lib/pdfExport';
+import { AMO_STATUS_META, formatCurrency, formatDateTime } from '../lib/constants';
+import { exportMaintenanceReportPdf, exportRtsCertificatePdf } from '../lib/pdfExport';
 import { Modal } from '../components/Modal';
 import { Pagination } from '../components/Pagination';
 import { EquipmentPicker } from '../components/EquipmentPicker';
@@ -18,9 +32,14 @@ import {
 
 export function MaintenancePage() {
   const { canEdit, isAdmin, isHq, activeBranchId, user, settings } = useAuth();
+  const canInspectAmo = Boolean(
+    user &&
+      (['hq_admin', 'branch_admin', 'branch_lead'].includes(user.role) || Number(user.inspector_auth) === 1)
+  );
   const showBranchBadge = isHq && activeBranchId === 'ALL';
   const [logs, setLogs] = useState<MaintenanceLog[]>([]);
   const [total, setTotal] = useState(0);
+  const [amoCounts, setAmoCounts] = useState({ open: 0, pending_inspection: 0, released: 0, rejected: 0 });
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(25);
   const [totalPages, setTotalPages] = useState(1);
@@ -32,8 +51,17 @@ export function MaintenancePage() {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [type, setType] = useState('ALL');
   const [category, setCategory] = useState('ALL');
+  const [amoStatusFilter, setAmoStatusFilter] = useState<string>('ALL');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+
+  // Feedback & AMO Inspection Modal
+  const [bannerMsg, setBannerMsg] = useState('');
+  const [bannerWarn, setBannerWarn] = useState<string[]>([]);
+  const [bannerErr, setBannerErr] = useState('');
+  const [inspectTarget, setInspectTarget] = useState<MaintenanceLog | null>(null);
+  const [inspectNotes, setInspectNotes] = useState('');
+  const [inspectBusy, setInspectBusy] = useState(false);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -71,6 +99,7 @@ export function MaintenancePage() {
     if (debouncedSearch) qs.set('search', debouncedSearch);
     if (type !== 'ALL') qs.set('type', type);
     if (category !== 'ALL') qs.set('category', category);
+    if (amoStatusFilter !== 'ALL') qs.set('amo_status', amoStatusFilter);
     if (dateFrom) qs.set('date_from', dateFrom);
     if (dateTo) qs.set('date_to', dateTo);
     api
@@ -79,13 +108,14 @@ export function MaintenancePage() {
         setLogs(res.items);
         setTotal(res.total);
         setTotalPages(res.total_pages);
+        if (res.amo_counts) setAmoCounts(res.amo_counts);
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [page, limit, debouncedSearch, type, category, dateFrom, dateTo]);
+  }, [page, limit, debouncedSearch, type, category, amoStatusFilter, dateFrom, dateTo]);
 
   useEffect(() => {
     if (modalOpen) {
@@ -102,8 +132,10 @@ export function MaintenancePage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setBannerErr('');
+    setBannerWarn([]);
     try {
-      await api.post('/maintenance', {
+      const created: any = await api.post('/maintenance', {
         equipment_id: Number(form.equipment_id),
         type: form.type,
         work_order_no: form.work_order_no,
@@ -125,6 +157,10 @@ export function MaintenancePage() {
 
       setModalOpen(false);
       setInlineParts([]);
+      setBannerMsg(`Log pemeliharaan ${created.work_order_no || ''} tersimpan (Status AMO: Menunggu Verifikasi RTS).`);
+      if (Array.isArray(created.amo_warnings) && created.amo_warnings.length > 0) {
+        setBannerWarn(created.amo_warnings);
+      }
       setForm((f) => ({
         ...f,
         title: '',
@@ -136,15 +172,64 @@ export function MaintenancePage() {
         notes: '',
       }));
       load();
+    } catch (err: any) {
+      setBannerErr(err.message || 'Gagal menyimpan log pemeliharaan.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  const handleReleaseRts = async () => {
+    if (!inspectTarget) return;
+    setInspectBusy(true);
+    setBannerErr('');
+    try {
+      const res = await api.post<{ message: string }>(`/maintenance/${inspectTarget.id}/release`, {
+        inspection_notes: inspectNotes,
+      });
+      setInspectTarget(null);
+      setInspectNotes('');
+      setBannerMsg(res.message);
+      load();
+    } catch (err: any) {
+      setBannerErr(err.message);
+    } finally {
+      setInspectBusy(false);
+    }
+  };
+
+  const handleRejectRts = async () => {
+    if (!inspectTarget) return;
+    if (!inspectNotes.trim()) {
+      setBannerErr('Isi catatan alasan pengembalian / revisi terlebih dahulu.');
+      return;
+    }
+    setInspectBusy(true);
+    setBannerErr('');
+    try {
+      const res = await api.post<{ message: string }>(`/maintenance/${inspectTarget.id}/reject`, {
+        inspection_notes: inspectNotes,
+      });
+      setInspectTarget(null);
+      setInspectNotes('');
+      setBannerMsg(res.message);
+      load();
+    } catch (err: any) {
+      setBannerErr(err.message);
+    } finally {
+      setInspectBusy(false);
+    }
+  };
+
   const handleDelete = async (id: number) => {
     if (!confirm('Hapus catatan pemeliharaan ini?')) return;
-    await api.delete(`/maintenance/${id}`);
-    load();
+    setBannerErr('');
+    try {
+      await api.delete(`/maintenance/${id}`);
+      load();
+    } catch (err: any) {
+      setBannerErr(err.message);
+    }
   };
 
   return (
@@ -197,6 +282,69 @@ export function MaintenancePage() {
             </button>
           )}
         </div>
+      </div>
+
+      {/* AMO Feedback & ATSEP Warning Banners */}
+      {bannerMsg && (
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+          <span className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-600" /> {bannerMsg}
+          </span>
+          <button type="button" onClick={() => setBannerMsg('')} className="text-[11px] underline">Tutup</button>
+        </div>
+      )}
+      {bannerWarn.length > 0 && (
+        <div className="rounded-xl bg-amber-50 px-4 py-2.5 text-xs text-amber-900 ring-1 ring-amber-200">
+          <p className="flex items-center gap-1.5 font-bold">
+            <AlertTriangle className="h-4 w-4 text-amber-600" /> Catatan Kepatuhan Lisensi ATSEP (CASR Part 69):
+          </p>
+          <ul className="mt-1 list-disc pl-5 text-[11px]">
+            {bannerWarn.map((w, i) => <li key={i}>{w}</li>)}
+          </ul>
+        </div>
+      )}
+      {bannerErr && (
+        <div className="flex items-center justify-between gap-2 rounded-xl bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 ring-1 ring-rose-200">
+          <span>{bannerErr}</span>
+          <button type="button" onClick={() => setBannerErr('')} className="text-[11px] underline">Tutup</button>
+        </div>
+      )}
+
+      {/* AMO Workflow Filter Strip */}
+      <div className="flex flex-wrap items-center gap-2">
+        {[
+          { key: 'ALL', label: 'Semua Status AMO', count: amoCounts.open + amoCounts.pending_inspection + amoCounts.released + amoCounts.rejected },
+          { key: 'PENDING_INSPECTION', label: 'Menunggu Verifikasi RTS', count: amoCounts.pending_inspection, tone: 'amber' },
+          { key: 'RELEASED', label: 'Released / RTS 🔒', count: amoCounts.released, tone: 'emerald' },
+          { key: 'REJECTED', label: 'Perlu Revisi', count: amoCounts.rejected, tone: 'rose' },
+          { key: 'OPEN', label: 'Open / Proses', count: amoCounts.open, tone: 'slate' },
+        ].map((tab) => {
+          const active = amoStatusFilter === tab.key;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => {
+                setAmoStatusFilter(tab.key);
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                active
+                  ? 'bg-[#0B2545] text-white shadow-xs'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <span>{tab.label}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                  active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                {tab.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {/* Compact Filters */}
@@ -277,21 +425,22 @@ export function MaintenancePage() {
                 <th className="px-3 py-2.5">Peralatan</th>
                 <th className="px-3 py-2.5">Pekerjaan &amp; Part</th>
                 <th className="px-3 py-2.5">Jenis</th>
-                <th className="px-3 py-2.5">Status Akhir</th>
+                <th className="px-3 py-2.5">Status Alat</th>
+                <th className="px-3 py-2.5">Status AMO / RTS</th>
                 <th className="px-3 py-2.5">Teknisi</th>
-                {isAdmin && <th className="px-3 py-2.5 text-right">Aksi</th>}
+                <th className="px-3 py-2.5 text-right">Aksi AMO</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="px-4 py-8 text-center text-xs text-slate-500">
+                  <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-500">
                     Memuat riwayat pemeliharaan...
                   </td>
                 </tr>
               ) : logs.length === 0 ? (
                 <tr>
-                  <td colSpan={isAdmin ? 8 : 7} className="px-4 py-8 text-center text-xs text-slate-500">
+                  <td colSpan={9} className="px-4 py-8 text-center text-xs text-slate-500">
                     Belum ada catatan pemeliharaan sesuai filter.
                   </td>
                 </tr>
@@ -352,25 +501,77 @@ export function MaintenancePage() {
                         <td className="whitespace-nowrap px-3 py-2">
                           <StatusBadge status={m.condition_after} />
                         </td>
-                        <td className="max-w-[140px] truncate px-3 py-2 font-medium text-slate-700">
-                          {m.technician_name}
+                        <td className="whitespace-nowrap px-3 py-2">
+                          {(() => {
+                            const st = (m.amo_status || 'PENDING_INSPECTION') as AmoStatus;
+                            const meta = AMO_STATUS_META[st] || AMO_STATUS_META.PENDING_INSPECTION;
+                            return (
+                              <div>
+                                <span className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold ${meta.badge}`}>
+                                  {st === 'RELEASED' && <Lock className="h-2.5 w-2.5" />}
+                                  {meta.short}
+                                </span>
+                                {m.rts_cert_no && (
+                                  <p className="mt-0.5 font-mono text-[9px] font-semibold text-emerald-700">
+                                    {m.rts_cert_no}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
-                        {isAdmin && (
-                          <td className="px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              onClick={() => handleDelete(m.id)}
-                              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </td>
-                        )}
+                        <td className="max-w-[140px] px-3 py-2">
+                          <p className="truncate font-medium text-slate-700">{m.technician_name}</p>
+                          {m.technician_license_no && (
+                            <p className="truncate font-mono text-[9px] text-slate-400">{m.technician_license_no}</p>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1">
+                            {m.amo_status === 'RELEASED' ? (
+                              <button
+                                type="button"
+                                onClick={() => exportRtsCertificatePdf(m, settings)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
+                                title="Cetak Sertifikat Return to Service (RTS)"
+                              >
+                                <Award className="h-3 w-3" /> RTS PDF
+                              </button>
+                            ) : (
+                              <>
+                                {canInspectAmo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setInspectTarget(m);
+                                      setInspectNotes(m.inspection_notes || '');
+                                      setBannerErr('');
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-[10px] font-bold text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100"
+                                    title="Verifikasi QA & Terbitkan Return to Service (RTS)"
+                                  >
+                                    <ShieldCheck className="h-3 w-3" /> Verifikasi RTS
+                                  </button>
+                                )}
+                                {isAdmin && !m.is_locked && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDelete(m.id)}
+                                    className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                    title="Hapus log (hanya sebelum RTS)"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </td>
                       </tr>
 
                       {isOpen && (
                         <tr className="bg-slate-50/70">
-                          <td colSpan={isAdmin ? 8 : 7} className="px-6 py-3.5 text-xs text-slate-700">
+                          <td colSpan={9} className="px-6 py-3.5 text-xs text-slate-700">
                             <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                               {m.symptoms && (
                                 <p>
@@ -414,11 +615,24 @@ export function MaintenancePage() {
                               )}
                               <div className="flex flex-wrap items-center justify-between pt-1 text-[11px] text-slate-500 md:col-span-2">
                                 <span>
-                                  Pemeriksa: <strong>{m.supervisor_name || '—'}</strong>
+                                  Pemeriksa / Inspector: <strong>{m.inspector_name || m.supervisor_name || '—'}</strong>
+                                  {m.inspector_license_no ? ` (${m.inspector_license_no})` : ''}
+                                  {m.inspected_at ? ` • ${formatDateTime(m.inspected_at)}` : ''}
                                   {m.notes ? ` • Catatan: ${m.notes}` : ''}
                                 </span>
                                 {m.cost > 0 && <span className="font-mono font-bold text-slate-800">{formatCurrency(m.cost)}</span>}
                               </div>
+                              {m.inspection_notes && (
+                                <div
+                                  className={`rounded-lg px-3 py-2 text-[11px] md:col-span-2 ${
+                                    m.amo_status === 'REJECTED'
+                                      ? 'bg-rose-50 text-rose-800 ring-1 ring-rose-200'
+                                      : 'bg-emerald-50 text-emerald-900 ring-1 ring-emerald-200'
+                                  }`}
+                                >
+                                  <strong>Catatan Verifikasi QA/Inspector ({m.rts_cert_no || m.amo_status}):</strong> {m.inspection_notes}
+                                </div>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -608,6 +822,97 @@ export function MaintenancePage() {
             </button>
           </div>
         </form>
+      </Modal>
+      {/* AMO Inspection & Return to Service (RTS) Modal */}
+      <Modal
+        open={Boolean(inspectTarget)}
+        onClose={() => setInspectTarget(null)}
+        title="Verifikasi QA & Return to Service (RTS)"
+        subtitle="Dual Sign-Off standar AMO: setelah diterbitkan RTS, log terkunci permanen dan sertifikat RTS dapat dicetak."
+        size="lg"
+      >
+        {inspectTarget && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-mono text-sm font-extrabold text-[#0B2545]">
+                  {inspectTarget.work_order_no} • {inspectTarget.equipment_code}
+                </p>
+                <StatusBadge status={inspectTarget.condition_after} />
+              </div>
+              <p className="mt-1 font-bold text-slate-800">{inspectTarget.title}</p>
+              <p className="mt-1 text-slate-600">{inspectTarget.actions_taken}</p>
+              {inspectTarget.measurements && (
+                <p className="mt-1.5 rounded bg-white px-2.5 py-1 font-mono text-[11px] text-sky-900 ring-1 ring-slate-200">
+                  Parameter Ukur: {inspectTarget.measurements}
+                </p>
+              )}
+              <div className="mt-2.5 grid grid-cols-1 gap-2 border-t border-slate-200 pt-2 sm:grid-cols-2">
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400">Teknisi Pelaksana</span>
+                  <p className="font-bold text-slate-800">{inspectTarget.technician_name}</p>
+                  <p className="font-mono text-[10px] text-slate-500">
+                    Lisensi ATSEP: {inspectTarget.technician_license_no || 'Belum tercatat'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold uppercase text-slate-400">Certifying Inspector (Anda)</span>
+                  <p className="font-bold text-emerald-800">{user?.full_name}</p>
+                  <p className="font-mono text-[10px] text-emerald-700">
+                    Lisensi ATSEP: {user?.atsep_license_no || 'Belum diisi di Profil'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                Catatan Verifikasi QA / Alasan Revisi
+              </label>
+              <textarea
+                rows={3}
+                value={inspectNotes}
+                onChange={(e) => setInspectNotes(e.target.value)}
+                placeholder="Contoh: Parameter RF/Modulasi sesuai toleransi CASR 171 & ICAO Annex 10. Layak Return to Service."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="rounded-xl bg-amber-50 p-3 text-[11px] text-amber-900 ring-1 ring-amber-200">
+              <strong>Perhatian Audit AMO:</strong> Begitu Anda menekan <strong>Terbitkan RTS &amp; Kunci Permanen</strong>,
+              catatan ini tidak lagi bisa diedit atau dihapus, dan akan tercatat di <em>Immutable Audit Trail</em>.
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+              <button
+                type="button"
+                disabled={inspectBusy}
+                onClick={handleRejectRts}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                <XCircle className="h-4 w-4" /> Kembalikan untuk Revisi
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setInspectTarget(null)}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-600"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={inspectBusy}
+                  onClick={handleReleaseRts}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  {inspectBusy ? 'Memproses...' : 'Terbitkan RTS & Kunci Permanen'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

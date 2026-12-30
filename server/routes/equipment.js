@@ -3,6 +3,7 @@ import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { enrichDurability } from '../durability.js';
 import { hasBranchAccess, resolveBranchScope, resolveTargetBranchId } from '../tenant.js';
+import { logAudit } from '../audit.js';
 
 const router = express.Router();
 
@@ -362,6 +363,15 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       req.user.id
     );
     const created = db.prepare('SELECT * FROM equipment WHERE id = ?').get(info.lastInsertRowid);
+    logAudit(req, {
+      branchId: created.branch_id,
+      action: 'CREATE',
+      entityType: 'equipment',
+      entityId: created.id,
+      entityCode: created.code,
+      summary: `Mendaftarkan peralatan baru ${created.code} — ${created.name} (${created.category}).`,
+      after: { code: created.code, name: created.name, category: created.category, status: created.status, location: created.location },
+    });
     res.status(201).json(created);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -419,6 +429,16 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
       id
     );
     const updated = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+    logAudit(req, {
+      branchId: updated.branch_id,
+      action: 'UPDATE',
+      entityType: 'equipment',
+      entityId: id,
+      entityCode: updated.code,
+      summary: `Memperbarui data peralatan ${updated.code} (${updated.name}) — status: ${existing.status} → ${updated.status}.`,
+      before: { name: existing.name, status: existing.status, location: existing.location, serial_number: existing.serial_number },
+      after: { name: updated.name, status: updated.status, location: updated.location, serial_number: updated.serial_number },
+    });
     res.json(updated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -431,12 +451,21 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
 // DELETE /api/equipment/:id (HQ Admin or Branch Admin for own branch)
 router.delete('/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT branch_id FROM equipment WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT branch_id, code, name, category FROM equipment WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
   if (!hasBranchAccess(req, existing.branch_id)) {
     return res.status(403).json({ error: 'Tidak dapat menghapus peralatan milik cabang lain.' });
   }
   db.prepare('DELETE FROM equipment WHERE id = ?').run(id);
+  logAudit(req, {
+    branchId: existing.branch_id,
+    action: 'DELETE',
+    entityType: 'equipment',
+    entityId: id,
+    entityCode: existing.code,
+    summary: `Menghapus peralatan ${existing.code} — ${existing.name}.`,
+    before: existing,
+  });
   res.json({ message: 'Peralatan berhasil dihapus.' });
 });
 

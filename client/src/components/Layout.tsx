@@ -19,6 +19,7 @@ import {
   Globe,
   MapPin,
   Smartphone,
+  ShieldCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ROLE_LABELS } from '../lib/constants';
@@ -67,6 +68,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
     { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
     ...(isHq || isBranchAdmin ? [{ to: '/branches', label: 'Cabang / Lokasi', icon: Building2 }] : []),
+    ...(isHq || isBranchAdmin || user?.role === 'branch_lead' ? [{ to: '/audit', label: 'Audit & AMO', icon: ShieldCheck }] : []),
     ...(isHqAdmin ? [{ to: '/backup', label: 'Backup & Update', icon: HardDrive }] : []),
     { to: '/settings', label: 'Pengguna & Profil', icon: Users },
   ];

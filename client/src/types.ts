@@ -6,6 +6,8 @@ export type PartReason = 'RUSAK' | 'UMUR_PAKAI' | 'PREVENTIVE' | 'UPGRADE' | 'LA
 export type PartDisposition = 'SCRAP' | 'KIRIM_REPAIR' | 'KALIBRASI' | 'DISIMPAN';
 export type FrequencyType = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'SEMIANNUAL' | 'ANNUAL' | 'CUSTOM';
 export type DocType = 'FOTO_ALAT' | 'FOTO_KERUSAKAN' | 'FOTO_PERBAIKAN' | 'BERITA_ACARA' | 'MANUAL' | 'KALIBRASI' | 'LAINNYA';
+export type AmoStatus = 'OPEN' | 'PENDING_INSPECTION' | 'RELEASED' | 'REJECTED';
+export type AtsepComplianceStatus = 'VALID' | 'EXPIRING_SOON' | 'EXPIRED' | 'NO_LICENSE';
 
 export interface Branch {
   id: number;
@@ -40,6 +42,10 @@ export interface User {
   branch_region?: string | null;
   is_hq?: boolean;
   unit: string;
+  atsep_license_no?: string;
+  atsep_ratings?: string;
+  atsep_valid_until?: string;
+  inspector_auth?: number;
   is_active?: number;
   created_at?: string;
 }
@@ -125,6 +131,17 @@ export interface MaintenanceLog {
   parts_replaced_count?: number;
   attachments_count?: number;
   replaced_parts?: Partial<PartReplacement>[];
+  amo_status?: AmoStatus;
+  rts_cert_no?: string;
+  technician_user_id?: number | null;
+  technician_license_no?: string;
+  inspector_user_id?: number | null;
+  inspector_name?: string;
+  inspector_license_no?: string;
+  inspected_at?: string | null;
+  inspection_notes?: string;
+  is_locked?: number;
+  created_by?: number | null;
 }
 
 export interface SparePart {
@@ -258,6 +275,37 @@ export interface PaginatedResponse<T> {
     due_soon: number;
     on_track: number;
   };
+  amo_counts?: {
+    open: number;
+    pending_inspection: number;
+    released: number;
+    rejected: number;
+  };
+}
+
+export interface AuditLog {
+  id: number;
+  created_at: string;
+  branch_id: number | null;
+  branch_code: string;
+  user_id: number | null;
+  username: string;
+  user_full_name: string;
+  user_role: string;
+  action: string;
+  entity_type: string;
+  entity_id: number | null;
+  entity_code: string;
+  summary: string;
+  before_json: string;
+  after_json: string;
+  ip_address: string;
+}
+
+export interface AtsepPersonnelItem extends User {
+  ratings_list: string[];
+  atsep_status: AtsepComplianceStatus;
+  days_remaining: number | null;
 }
 
 export interface EquipmentOption {

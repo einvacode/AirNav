@@ -17,7 +17,7 @@ import {
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { Role, User } from '../types';
-import { ROLE_LABELS } from '../lib/constants';
+import { ATSEP_RATING_OPTIONS, formatDate, ROLE_LABELS } from '../lib/constants';
 import { Modal } from '../components/Modal';
 
 export function UsersSettingsPage() {
@@ -63,7 +63,20 @@ export function UsersSettingsPage() {
     branch_id: '',
     unit: 'Teknik CNS-ATM',
     password: '',
+    atsep_license_no: '',
+    atsep_ratings: '',
+    atsep_valid_until: '',
+    inspector_auth: 0,
   });
+
+  const toggleRating = (code: string) => {
+    const curr = uForm.atsep_ratings
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const next = curr.includes(code) ? curr.filter((c) => c !== code) : [...curr, code];
+    setUForm({ ...uForm, atsep_ratings: next.join(',') });
+  };
 
   useEffect(() => {
     if (user) {
@@ -217,6 +230,10 @@ export function UsersSettingsPage() {
       branch_id: defaultBranch,
       unit: 'Teknik CNS-ATM',
       password: '',
+      atsep_license_no: '',
+      atsep_ratings: 'COM,NAV,SUP',
+      atsep_valid_until: '',
+      inspector_auth: 0,
     });
     setUserModal(true);
   };
@@ -231,6 +248,10 @@ export function UsersSettingsPage() {
       branch_id: u.branch_id ? String(u.branch_id) : '',
       unit: u.unit || '',
       password: '',
+      atsep_license_no: u.atsep_license_no || '',
+      atsep_ratings: u.atsep_ratings || '',
+      atsep_valid_until: u.atsep_valid_until || '',
+      inspector_auth: Number(u.inspector_auth || 0),
     });
     setUserModal(true);
   };
@@ -247,6 +268,10 @@ export function UsersSettingsPage() {
           role: uForm.role,
           branch_id: isTargetHq ? null : (uForm.branch_id ? Number(uForm.branch_id) : null),
           unit: uForm.unit,
+          atsep_license_no: uForm.atsep_license_no,
+          atsep_ratings: uForm.atsep_ratings,
+          atsep_valid_until: uForm.atsep_valid_until,
+          inspector_auth: uForm.inspector_auth,
         };
         if (uForm.password.trim()) {
           payload.password = uForm.password;
@@ -327,6 +352,7 @@ export function UsersSettingsPage() {
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase text-slate-500">
                   <th className="px-4 py-2.5">Username</th>
                   <th className="px-4 py-2.5">Nama Lengkap &amp; NIP</th>
+                  <th className="px-4 py-2.5">Lisensi ATSEP (CASR 69)</th>
                   <th className="px-4 py-2.5">Lokasi / Cabang</th>
                   <th className="px-4 py-2.5">Hak Akses</th>
                   <th className="px-4 py-2.5">Status</th>
@@ -342,6 +368,33 @@ export function UsersSettingsPage() {
                       <p className="font-mono text-[11px] text-slate-500">
                         {u.nip || '—'} • {u.unit}
                       </p>
+                    </td>
+                    <td className="px-4 py-3">
+                      {u.atsep_license_no ? (
+                        <div>
+                          <p className="font-mono text-[11px] font-bold text-[#0B2545]">{u.atsep_license_no}</p>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                            {(u.atsep_ratings || '')
+                              .split(',')
+                              .filter(Boolean)
+                              .map((r) => (
+                                <span key={r} className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-indigo-700">
+                                  {r}
+                                </span>
+                              ))}
+                            {Number(u.inspector_auth) === 1 && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-extrabold text-emerald-800">
+                                RTS INSPECTOR
+                              </span>
+                            )}
+                          </div>
+                          {u.atsep_valid_until && (
+                            <p className="mt-0.5 text-[10px] text-slate-500">s/d {formatDate(u.atsep_valid_until)}</p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {u.branch_code ? (
@@ -790,6 +843,66 @@ export function UsersSettingsPage() {
               onChange={(e) => setUForm({ ...uForm, unit: e.target.value })}
               className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
             />
+          </div>
+
+          {/* AMO / CASR Part 69 ATSEP License Section */}
+          <div className="space-y-2.5 rounded-xl border border-sky-200 bg-sky-50/40 p-3">
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-[#0B2545]">
+              Lisensi &amp; Rating ATSEP (CASR Part 69 — Standar AMO)
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-700">No. Lisensi ATSEP</label>
+                <input
+                  value={uForm.atsep_license_no}
+                  onChange={(e) => setUForm({ ...uForm, atsep_license_no: e.target.value })}
+                  placeholder="ATSEP-69-WIII-0205"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-semibold text-slate-700">Berlaku s/d (Recurrent)</label>
+                <input
+                  type="date"
+                  value={uForm.atsep_valid_until}
+                  onChange={(e) => setUForm({ ...uForm, atsep_valid_until: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-slate-700">Rating Peralatan CNS-ATM</label>
+              <div className="flex flex-wrap gap-1.5">
+                {ATSEP_RATING_OPTIONS.map((code) => {
+                  const selected = uForm.atsep_ratings
+                    .split(',')
+                    .map((s) => s.trim())
+                    .includes(code);
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => toggleRating(code)}
+                      className={`rounded-lg px-2.5 py-1 font-mono text-[11px] font-bold transition ${
+                        selected
+                          ? 'bg-[#0B2545] text-sky-300 shadow-xs'
+                          : 'border border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
+                      }`}
+                    >
+                      {code}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 pt-0.5 text-xs font-semibold text-emerald-900">
+              <input
+                type="checkbox"
+                checked={uForm.inspector_auth === 1}
+                onChange={(e) => setUForm({ ...uForm, inspector_auth: e.target.checked ? 1 : 0 })}
+              />
+              Kewenangan Certifying Staff / Inspector (Boleh Terbitkan Return to Service / RTS)
+            </label>
           </div>
           <div>
             <label className="mb-1 block text-xs font-semibold text-slate-700">

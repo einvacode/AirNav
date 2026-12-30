@@ -325,3 +325,144 @@ export async function exportPartsReportPdf(
   addFooters(doc);
   doc.save(`Laporan-SparePart-AirNav-${new Date().toISOString().slice(0, 10)}.pdf`);
 }
+
+// AMO Phase 1 — Official Certificate of Release to Service (RTS) PDF
+export async function exportRtsCertificatePdf(log: MaintenanceLog, settings?: AppSettings) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const logoDataUrl = await loadLogoDataUrl(settings?.company_logo);
+  const certNo = log.rts_cert_no || `RTS-${log.work_order_no || log.id}`;
+
+  drawHeader(
+    doc,
+    'CERTIFICATE OF RELEASE TO SERVICE (RTS)',
+    `No. Sertifikat: ${certNo}`,
+    settings,
+    logoDataUrl
+  );
+
+  // Official AMO Banner
+  doc.setFillColor(236, 253, 245);
+  doc.setDrawColor(16, 185, 129);
+  doc.roundedRect(14, 36, 182, 13, 2, 2, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(6, 95, 70);
+  doc.text('STATUS AMO: RELEASED TO SERVICE (TERKUNCI PERMANEN / AUDIT COMPLIANT)', 18, 42);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.8);
+  doc.setTextColor(4, 120, 87);
+  doc.text(
+    'Sesuai Standar Pemeliharaan Fasilitas Telekomunikasi Penerbangan (CASR Part 171 / CASR Part 69 ATSEP / ICAO Annex 10)',
+    18,
+    46.5
+  );
+
+  // Section 1: Equipment & Work Order Identity
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(11, 37, 69);
+  doc.text('1. IDENTITAS WORK ORDER & PERALATAN', 14, 57);
+
+  autoTable(doc, {
+    startY: 60,
+    theme: 'grid',
+    styles: { fontSize: 8.3, cellPadding: 2.3, textColor: [15, 23, 42] },
+    columnStyles: {
+      0: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 38 },
+      1: { cellWidth: 53 },
+      2: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 38 },
+      3: { cellWidth: 53 },
+    },
+    body: [
+      ['No. Sertifikat RTS', certNo, 'No. Work Order', log.work_order_no || '-'],
+      ['Kode Peralatan', log.equipment_code || '-', 'Kategori CNS-ATM', log.equipment_category || '-'],
+      ['Nama Peralatan', log.equipment_name || '-', 'Lokasi / Cabang', `${log.branch_code ? `[${log.branch_code}] ` : ''}${log.equipment_location || log.branch_name || '-'}`],
+      ['Jenis Pekerjaan', MAINT_TYPE_META[log.type]?.label || log.type, 'Downtime', `${log.downtime_minutes || 0} menit`],
+      ['Waktu Mulai', formatDateTime(log.start_date), 'Waktu Selesai', formatDateTime(log.end_date)],
+      ['Kondisi Sebelum', log.condition_before || '-', 'Kondisi Sesudah', log.condition_after || '-'],
+    ],
+  });
+
+  // Section 2: Scope of Work & Measurement Results
+  let y = (doc as any).lastAutoTable.finalY + 7;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(11, 37, 69);
+  doc.text('2. RINCIAN PEKERJAAN & PARAMETER UKUR', 14, y);
+
+  autoTable(doc, {
+    startY: y + 3,
+    theme: 'grid',
+    styles: { fontSize: 8.2, cellPadding: 2.4, textColor: [15, 23, 42] },
+    columnStyles: { 0: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 42 } },
+    body: [
+      ['Judul Pekerjaan', log.title],
+      ['Gejala / Temuan Awal', log.symptoms || '-'],
+      ['Analisis Root Cause', log.root_cause || '-'],
+      ['Tindakan Pemeliharaan', log.actions_taken || '-'],
+      ['Parameter Pengukuran', log.measurements || '-'],
+      ['Catatan Verifikasi QA/QC', log.inspection_notes || '-'],
+    ],
+  });
+
+  // Section 3: Replaced Parts (if any)
+  y = (doc as any).lastAutoTable.finalY + 7;
+  if (log.replaced_parts && log.replaced_parts.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(11, 37, 69);
+    doc.text(`3. SUKU CADANG YANG DIGANTI (${log.replaced_parts.length} Item)`, 14, y);
+    autoTable(doc, {
+      startY: y + 3,
+      theme: 'striped',
+      headStyles: { fillColor: [11, 37, 69], fontSize: 8, textColor: 255 },
+      styles: { fontSize: 7.8, cellPadding: 2 },
+      head: [['Nama Suku Cadang', 'Merk / P/N', 'Qty', 'S/N Lama', 'S/N Baru']],
+      body: log.replaced_parts.map((p) => [
+        p.part_name || '-',
+        `${p.part_brand || '-'} / ${p.part_number || '-'}`,
+        `${p.quantity || 1} ${p.unit || 'Unit'}`,
+        p.old_serial_number || '-',
+        p.new_serial_number || '-',
+      ]),
+    });
+    y = (doc as any).lastAutoTable.finalY + 8;
+  }
+
+  // Section 4: Dual Sign-Off Statement & Certification Box
+  if (y > 225) {
+    doc.addPage();
+    y = 24;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.setTextColor(11, 37, 69);
+  doc.text('PERNYATAAN SERTIFIKASI & DUAL SIGN-OFF AMO', 14, y);
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(7.8);
+  doc.setTextColor(51, 65, 85);
+  doc.text(
+    'Dengan ini dinyatakan bahwa pekerjaan pemeliharaan/perbaikan pada peralatan di atas telah dilaksanakan sesuai prosedur teknis yang berlaku dan peralatan dinyatakan laik untuk kembali dioperasikan (Return to Service).',
+    14,
+    y + 5,
+    { maxWidth: 182 }
+  );
+
+  autoTable(doc, {
+    startY: y + 12,
+    theme: 'grid',
+    headStyles: { fillColor: [11, 37, 69], fontSize: 8.5, textColor: 255, halign: 'center' },
+    styles: { fontSize: 8.2, cellPadding: 3, halign: 'center', textColor: [15, 23, 42] },
+    head: [['TEKNISI PELAKSANA (PERFORMED BY)', 'INSPEKTOR / CERTIFYING STAFF (RELEASED BY)']],
+    body: [
+      [
+        `Nama: ${log.technician_name || '-'}\nNo. Lisensi ATSEP: ${log.technician_license_no || '—'}\nTanggal Pelaksanaan: ${formatDateTime(log.end_date || log.start_date)}\n\n[Ditandatangani Secara Elektronik di SIPAL AirNav]`,
+        `Nama: ${log.inspector_name || log.supervisor_name || '-'}\nNo. Lisensi ATSEP: ${log.inspector_license_no || '—'}\nTanggal Release (RTS): ${formatDateTime(log.inspected_at)}\n\n[TERVERIFIKASI & DIKUNCI PERMANEN — ${certNo}]`,
+      ],
+    ],
+  });
+
+  addFooters(doc);
+  doc.save(`${certNo.replace(/[^A-Za-z0-9_-]/g, '_')}.pdf`);
+}

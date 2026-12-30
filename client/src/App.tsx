@@ -14,6 +14,7 @@ const QrLabelsPage = lazy(() => import('./pages/QrLabelsPage').then((m) => ({ de
 const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
 const BranchesPage = lazy(() => import('./pages/BranchesPage').then((m) => ({ default: m.BranchesPage })));
 const BackupSyncPage = lazy(() => import('./pages/BackupSyncPage').then((m) => ({ default: m.BackupSyncPage })));
+const AuditAmoPage = lazy(() => import('./pages/AuditAmoPage').then((m) => ({ default: m.AuditAmoPage })));
 const UsersSettingsPage = lazy(() => import('./pages/UsersSettingsPage').then((m) => ({ default: m.UsersSettingsPage })));
 
 function PageLoader() {
@@ -52,6 +53,7 @@ function AppRoutes() {
           <Route path="/qr-labels" element={<QrLabelsPage />} />
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/branches" element={<BranchesPage />} />
+          <Route path="/audit" element={<AuditAmoPage />} />
           <Route path="/backup" element={<BackupSyncPage />} />
           <Route path="/settings" element={<UsersSettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

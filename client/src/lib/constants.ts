@@ -1,4 +1,5 @@
 import type {
+  AmoStatus,
   DocType,
   EquipmentCategory,
   EquipmentStatus,
@@ -8,6 +9,31 @@ import type {
   PartReason,
   Role,
 } from '../types';
+
+export const AMO_STATUS_META: Record<AmoStatus, { label: string; short: string; badge: string }> = {
+  OPEN: {
+    label: 'Open / Dalam Pengerjaan',
+    short: 'OPEN',
+    badge: 'bg-slate-100 text-slate-700 ring-1 ring-slate-200',
+  },
+  PENDING_INSPECTION: {
+    label: 'Menunggu Verifikasi RTS',
+    short: 'MENUNGGU RTS',
+    badge: 'bg-amber-50 text-amber-800 ring-1 ring-amber-200',
+  },
+  RELEASED: {
+    label: 'Return to Service (RTS)',
+    short: 'RTS RELEASED',
+    badge: 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-300',
+  },
+  REJECTED: {
+    label: 'Dikembalikan / Revisi',
+    short: 'PERLU REVISI',
+    badge: 'bg-rose-50 text-rose-700 ring-1 ring-rose-200',
+  },
+};
+
+export const ATSEP_RATING_OPTIONS: EquipmentCategory[] = ['COM', 'NAV', 'SUR', 'ATM', 'SUP'];
 
 export const CATEGORY_META: Record<
   EquipmentCategory,

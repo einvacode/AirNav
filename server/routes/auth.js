@@ -5,6 +5,7 @@ import multer from 'multer';
 import { db, UPLOADS_DIR } from '../db.js';
 import { hashPassword, verifyPassword, signToken, requireAuth, requireRole } from '../auth.js';
 import { ALL_ROLES, BRANCH_ROLES, isHqRole } from '../tenant.js';
+import { logAudit } from '../audit.js';
 
 const router = express.Router();
 
@@ -108,6 +109,10 @@ function hydrateUser(userRow) {
     branch_region,
     is_hq: isHqRole(userRow.role),
     unit: userRow.unit,
+    atsep_license_no: userRow.atsep_license_no || '',
+    atsep_ratings: userRow.atsep_ratings || '',
+    atsep_valid_until: userRow.atsep_valid_until || '',
+    inspector_auth: Number(userRow.inspector_auth || 0),
     is_active: userRow.is_active,
     created_at: userRow.created_at,
   };
@@ -139,13 +144,23 @@ router.post('/login', (req, res) => {
   clearLoginFailures(ip);
   const payload = hydrateUser(user);
   const token = signToken(payload);
+  logAudit(req, {
+    actor: payload,
+    branchId: payload.branch_id,
+    branchCode: payload.branch_code || 'HQ',
+    action: 'LOGIN',
+    entityType: 'user',
+    entityId: payload.id,
+    entityCode: payload.username,
+    summary: `Login berhasil: ${payload.full_name} (${payload.username} — ${payload.role}).`,
+  });
   res.json({ token, user: payload });
 });
 
 // GET /api/auth/me
 router.get('/me', requireAuth, (req, res) => {
   const userRow = db
-    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
+    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth, created_at FROM users WHERE id = ?')
     .get(req.user.id);
   if (!userRow || !userRow.is_active) {
     return res.status(401).json({ error: 'Akun tidak aktif.' });
@@ -154,26 +169,29 @@ router.get('/me', requireAuth, (req, res) => {
   res.json({ user: hydrateUser(userRow), settings });
 });
 
-// PUT /api/auth/profile (Self edit full_name, nip, unit)
+// PUT /api/auth/profile (Self edit full_name, nip, unit, atsep info)
 router.put('/profile', requireAuth, (req, res) => {
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
-  const { full_name, nip, unit } = req.body || {};
+  const { full_name, nip, unit, atsep_license_no, atsep_ratings, atsep_valid_until } = req.body || {};
   if (full_name !== undefined && !String(full_name).trim()) {
     return res.status(400).json({ error: 'Nama lengkap tidak boleh kosong.' });
   }
   db.prepare(`
-    UPDATE users SET full_name = ?, nip = ?, unit = ? WHERE id = ?
+    UPDATE users SET full_name = ?, nip = ?, unit = ?, atsep_license_no = ?, atsep_ratings = ?, atsep_valid_until = ? WHERE id = ?
   `).run(
     full_name !== undefined ? String(full_name).trim() : existing.full_name,
     nip !== undefined ? String(nip).trim() : existing.nip,
     unit !== undefined ? String(unit).trim() : existing.unit,
+    atsep_license_no !== undefined ? String(atsep_license_no).trim() : (existing.atsep_license_no || ''),
+    atsep_ratings !== undefined ? String(atsep_ratings).trim() : (existing.atsep_ratings || ''),
+    atsep_valid_until !== undefined ? String(atsep_valid_until).trim() : (existing.atsep_valid_until || ''),
     req.user.id
   );
   const updated = db
-    .prepare('SELECT id, username, full_name, nip, role, unit, is_active, created_at FROM users WHERE id = ?')
+    .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth, created_at FROM users WHERE id = ?')
     .get(req.user.id);
-  res.json(updated);
+  res.json(hydrateUser(updated));
 });
 
 // POST /api/auth/change-password
@@ -199,7 +217,8 @@ router.get('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req,
   const params = filterBranch ? [filterBranch] : [];
 
   const users = db.prepare(`
-    SELECT u.id, u.username, u.full_name, u.nip, u.role, u.branch_id, u.unit, u.is_active, u.created_at,
+    SELECT u.id, u.username, u.full_name, u.nip, u.role, u.branch_id, u.unit, u.is_active,
+           u.atsep_license_no, u.atsep_ratings, u.atsep_valid_until, u.inspector_auth, u.created_at,
            b.code AS branch_code, b.name AS branch_name
     FROM users u
     LEFT JOIN branches b ON b.id = u.branch_id
@@ -211,7 +230,19 @@ router.get('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req,
 
 // POST /api/auth/users (HQ Admin or Branch Admin)
 router.post('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req, res) => {
-  const { username, full_name, nip = '', role = 'technician', branch_id, unit = 'Teknik CNS-ATM', password } = req.body || {};
+  const {
+    username,
+    full_name,
+    nip = '',
+    role = 'technician',
+    branch_id,
+    unit = 'Teknik CNS-ATM',
+    password,
+    atsep_license_no = '',
+    atsep_ratings = '',
+    atsep_valid_until = '',
+    inspector_auth = 0,
+  } = req.body || {};
   if (!username || !full_name || !password || password.length < 6) {
     return res.status(400).json({ error: 'Username, nama lengkap, dan password (min. 6 karakter) wajib diisi.' });
   }
@@ -240,13 +271,39 @@ router.post('/users', requireAuth, requireRole('hq_admin', 'branch_admin'), (req
   }
 
   try {
+    const inspFlag = Number(inspector_auth) ? 1 : (['hq_admin', 'branch_admin', 'branch_lead'].includes(role) ? 1 : 0);
     const info = db
-      .prepare('INSERT INTO users (username, full_name, nip, role, branch_id, unit, password_hash) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(username.trim().toLowerCase(), full_name.trim(), nip.trim(), role, targetBranchId, unit.trim(), hashPassword(password));
+      .prepare(`
+        INSERT INTO users (username, full_name, nip, role, branch_id, unit, password_hash, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        username.trim().toLowerCase(),
+        full_name.trim(),
+        nip.trim(),
+        role,
+        targetBranchId,
+        unit.trim(),
+        hashPassword(password),
+        String(atsep_license_no || '').trim(),
+        String(atsep_ratings || '').trim(),
+        String(atsep_valid_until || '').trim(),
+        inspFlag
+      );
     const created = db
-      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth, created_at FROM users WHERE id = ?')
       .get(info.lastInsertRowid);
-    res.status(201).json(hydrateUser(created));
+    const hydrated = hydrateUser(created);
+    logAudit(req, {
+      branchId: targetBranchId,
+      action: 'CREATE',
+      entityType: 'user',
+      entityId: hydrated.id,
+      entityCode: hydrated.username,
+      summary: `Membuat akun ${hydrated.full_name} (${hydrated.username}, role: ${hydrated.role}${hydrated.atsep_license_no ? `, ATSEP: ${hydrated.atsep_license_no}` : ''}).`,
+      after: { username: hydrated.username, role: hydrated.role, atsep_license_no: hydrated.atsep_license_no, inspector_auth: hydrated.inspector_auth },
+    });
+    res.status(201).json(hydrated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: 'Username sudah digunakan.' });
@@ -267,7 +324,20 @@ router.put('/users/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (
     }
   }
 
-  const { username, full_name, nip, role, branch_id, unit, is_active, password } = req.body || {};
+  const {
+    username,
+    full_name,
+    nip,
+    role,
+    branch_id,
+    unit,
+    is_active,
+    password,
+    atsep_license_no,
+    atsep_ratings,
+    atsep_valid_until,
+    inspector_auth,
+  } = req.body || {};
   if (id === req.user.id && is_active === 0) {
     return res.status(400).json({ error: 'Tidak dapat menonaktifkan akun sendiri.' });
   }
@@ -314,7 +384,11 @@ router.put('/users/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (
         role = ?,
         branch_id = ?,
         unit = ?,
-        is_active = ?
+        is_active = ?,
+        atsep_license_no = ?,
+        atsep_ratings = ?,
+        atsep_valid_until = ?,
+        inspector_auth = ?
       WHERE id = ?
     `).run(
       nextUsername,
@@ -324,15 +398,30 @@ router.put('/users/:id', requireAuth, requireRole('hq_admin', 'branch_admin'), (
       nextBranchId,
       unit !== undefined ? String(unit).trim() : existing.unit,
       typeof is_active === 'number' ? is_active : existing.is_active,
+      atsep_license_no !== undefined ? String(atsep_license_no).trim() : (existing.atsep_license_no || ''),
+      atsep_ratings !== undefined ? String(atsep_ratings).trim() : (existing.atsep_ratings || ''),
+      atsep_valid_until !== undefined ? String(atsep_valid_until).trim() : (existing.atsep_valid_until || ''),
+      inspector_auth !== undefined ? (Number(inspector_auth) ? 1 : 0) : Number(existing.inspector_auth || 0),
       id
     );
     if (password && password.length >= 6) {
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(password), id);
     }
     const updated = db
-      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, username, full_name, nip, role, branch_id, unit, is_active, atsep_license_no, atsep_ratings, atsep_valid_until, inspector_auth, created_at FROM users WHERE id = ?')
       .get(id);
-    res.json(hydrateUser(updated));
+    const hydrated = hydrateUser(updated);
+    logAudit(req, {
+      branchId: nextBranchId,
+      action: 'UPDATE',
+      entityType: 'user',
+      entityId: id,
+      entityCode: hydrated.username,
+      summary: `Memperbarui profil/lisensi akun ${hydrated.full_name} (${hydrated.username}).`,
+      before: { role: existing.role, atsep_license_no: existing.atsep_license_no, atsep_ratings: existing.atsep_ratings, atsep_valid_until: existing.atsep_valid_until, inspector_auth: existing.inspector_auth },
+      after: { role: hydrated.role, atsep_license_no: hydrated.atsep_license_no, atsep_ratings: hydrated.atsep_ratings, atsep_valid_until: hydrated.atsep_valid_until, inspector_auth: hydrated.inspector_auth },
+    });
+    res.json(hydrated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
       return res.status(409).json({ error: `Username "${nextUsername}" sudah digunakan akun lain.` });
