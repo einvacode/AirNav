@@ -13,10 +13,11 @@ import {
   Edit2,
   Trash2,
   Search,
+  ShieldCheck,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { PaginatedResponse, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
+import type { PaginatedResponse, PartAmoCondition, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
 import { CategoryBadge } from '../components/Badges';
 import {
   DISPOSITION_LABELS,
@@ -34,6 +35,10 @@ import { EquipmentPicker } from '../components/EquipmentPicker';
 
 export function PartsPage() {
   const { canEdit, isAdmin, isHq, activeBranchId, user, settings } = useAuth();
+  const canInspectAmo = Boolean(
+    user &&
+      (['hq_admin', 'branch_admin', 'branch_lead'].includes(user.role) || Number(user.inspector_auth) === 1)
+  );
   const showBranchBadge = isHq && activeBranchId === 'ALL';
   const [tab, setTab] = useState<'durability' | 'replacements' | 'inventory'>('durability');
 
@@ -54,6 +59,12 @@ export function PartsPage() {
   const [inventory, setInventory] = useState<SparePart[]>([]);
   const [lowCount, setLowCount] = useState(0);
   const [lowOnly, setLowOnly] = useState(false);
+  const [amoCondFilter, setAmoCondFilter] = useState<'ALL' | 'SERVICEABLE' | 'QUARANTINE' | 'UNSERVICEABLE' | 'SHELF_ALERT'>('ALL');
+  const [amoSummary, setAmoSummary] = useState({ serviceable: 0, quarantine: 0, unserviceable: 0, shelf_alert: 0 });
+  const [inspectSp, setInspectSp] = useState<SparePart | null>(null);
+  const [inspectSpForm, setInspectSpForm] = useState({ coc_number: '', batch_lot_no: '', shelf_life_until: '', amo_condition: 'SERVICEABLE' as PartAmoCondition, notes: '' });
+  const [bannerMsg, setBannerMsg] = useState('');
+  const [bannerErr, setBannerErr] = useState('');
 
   // Full spare parts dropdown only loaded when modal opens
   const [modalSpareParts, setModalSpareParts] = useState<SparePart[]>([]);
@@ -103,6 +114,10 @@ export function PartsPage() {
     expected_life_days: '365',
     reminder_before_days: '30',
     durability_notes: '',
+    amo_condition: 'SERVICEABLE' as PartAmoCondition,
+    batch_lot_no: '',
+    coc_number: '',
+    shelf_life_until: '',
     notes: '',
   });
 
@@ -144,6 +159,7 @@ export function PartsPage() {
         .finally(() => setLoading(false));
     } else {
       if (lowOnly) qs.set('low_stock', '1');
+      if (amoCondFilter !== 'ALL') qs.set('amo_condition', amoCondFilter);
       api
         .get<PaginatedResponse<SparePart>>(`/parts?${qs.toString()}`)
         .then((res) => {
@@ -151,6 +167,7 @@ export function PartsPage() {
           setTotal(res.total);
           setTotalPages(res.total_pages);
           setLowCount(res.low_total ?? 0);
+          if (res.amo_summary) setAmoSummary(res.amo_summary);
         })
         .finally(() => setLoading(false));
     }
@@ -158,7 +175,7 @@ export function PartsPage() {
 
   useEffect(() => {
     loadActiveTab();
-  }, [tab, page, limit, debouncedSearch, durabilityFilter, lowOnly]);
+  }, [tab, page, limit, debouncedSearch, durabilityFilter, lowOnly, amoCondFilter]);
 
   // Initial badge counts
   useEffect(() => {
@@ -269,6 +286,10 @@ export function PartsPage() {
         expected_life_days: String(sp.expected_life_days || 0),
         reminder_before_days: String(sp.reminder_before_days || 30),
         durability_notes: sp.durability_notes || '',
+        amo_condition: (sp.amo_condition || 'SERVICEABLE') as PartAmoCondition,
+        batch_lot_no: sp.batch_lot_no || '',
+        coc_number: sp.coc_number || '',
+        shelf_life_until: sp.shelf_life_until || '',
         notes: sp.notes,
       });
     } else {
@@ -288,6 +309,10 @@ export function PartsPage() {
         expected_life_days: '365',
         reminder_before_days: '30',
         durability_notes: '',
+        amo_condition: 'QUARANTINE',
+        batch_lot_no: '',
+        coc_number: '',
+        shelf_life_until: '',
         notes: '',
       });
     }
@@ -328,6 +353,23 @@ export function PartsPage() {
       setStockModal(null);
       setStockForm({ movement_type: 'IN', quantity: '1', notes: '' });
       loadActiveTab();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleIncomingInspect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectSp) return;
+    setSaving(true);
+    setBannerErr('');
+    try {
+      const res = await api.post<{ message: string }>(`/parts/${inspectSp.id}/incoming-inspect`, inspectSpForm);
+      setBannerMsg(res.message);
+      setInspectSp(null);
+      loadActiveTab();
+    } catch (err: any) {
+      setBannerErr(err.message);
     } finally {
       setSaving(false);
     }
@@ -689,19 +731,63 @@ export function PartsPage() {
         </div>
       )}
 
-      {/* TAB 3: INVENTORY */}
+      {/* TAB 3: INVENTORY (AMO Tagging: Serviceable / Quarantine / Unserviceable + CoC + Shelf-Life) */}
       {tab === 'inventory' && (
-        <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+        <div className="space-y-3">
+          {bannerMsg && (
+            <div className="flex items-center justify-between rounded-xl bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+              <span>{bannerMsg}</span>
+              <button type="button" onClick={() => setBannerMsg('')} className="underline">Tutup</button>
+            </div>
+          )}
+          {bannerErr && (
+            <div className="flex items-center justify-between rounded-xl bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-800 ring-1 ring-rose-200">
+              <span>{bannerErr}</span>
+              <button type="button" onClick={() => setBannerErr('')} className="underline">Tutup</button>
+            </div>
+          )}
+
+          {/* AMO Condition Filter Pills */}
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { key: 'ALL', label: 'Semua Tag AMO', count: amoSummary.serviceable + amoSummary.quarantine + amoSummary.unserviceable },
+              { key: 'SERVICEABLE', label: 'Tag Hijau (Serviceable)', count: amoSummary.serviceable },
+              { key: 'QUARANTINE', label: 'Karantina (Incoming QA)', count: amoSummary.quarantine },
+              { key: 'UNSERVICEABLE', label: 'Tag Merah (Unserviceable)', count: amoSummary.unserviceable },
+              { key: 'SHELF_ALERT', label: 'Shelf-Life Alert (H-60)', count: amoSummary.shelf_alert },
+            ].map((p) => (
+              <button
+                key={p.key}
+                type="button"
+                onClick={() => {
+                  setAmoCondFilter(p.key as any);
+                  setPage(1);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                  amoCondFilter === p.key
+                    ? 'bg-[#0B2545] text-white'
+                    : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <span>{p.label}</span>
+                <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${amoCondFilter === p.key ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'}`}>
+                  {p.count}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-[11px]">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-bold uppercase text-slate-500">
                   <th className="px-3 py-2.5">Kode &amp; Nama Part</th>
                   <th className="px-3 py-2.5">P/N &amp; Merek</th>
+                  <th className="px-3 py-2.5">Tag AMO, CoC &amp; Shelf-Life</th>
                   <th className="px-3 py-2.5">Durability / Usia Pakai</th>
                   <th className="px-3 py-2.5">Lokasi Gudang</th>
                   <th className="px-3 py-2.5 text-center">Stok / Min</th>
-                  <th className="px-3 py-2.5">Harga</th>
                   <th className="px-3 py-2.5 text-right">Aksi</th>
                 </tr>
               </thead>
@@ -713,8 +799,9 @@ export function PartsPage() {
                 ) : (
                   inventory.map((sp) => {
                     const isLow = sp.stock_qty <= sp.min_stock;
+                    const cond = sp.amo_condition || 'SERVICEABLE';
                     return (
-                      <tr key={sp.id} className={isLow ? 'bg-rose-50/35' : 'hover:bg-slate-50/60'}>
+                      <tr key={sp.id} className={cond === 'QUARANTINE' ? 'bg-amber-50/40' : isLow ? 'bg-rose-50/35' : 'hover:bg-slate-50/60'}>
                         <td className="px-3 py-2">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {showBranchBadge && sp.branch_code && (
@@ -725,13 +812,53 @@ export function PartsPage() {
                             <CategoryBadge category={sp.category} />
                             <span className="font-mono text-xs font-bold text-[#0B2545]">{sp.part_code}</span>
                           </div>
-                          <p className="mt-0.5 max-w-[220px] truncate text-xs font-bold text-slate-800">{sp.name}</p>
+                          <p className="mt-0.5 max-w-[210px] truncate text-xs font-bold text-slate-800">{sp.name}</p>
                         </td>
                         <td className="px-3 py-2">
                           <p className="font-mono text-slate-700">{sp.part_number}</p>
                           <p className="text-[10px] font-semibold text-sky-700">{sp.brand || '—'}</p>
                         </td>
-                        <td className="max-w-[220px] px-3 py-2">
+                        <td className="px-3 py-2">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {cond === 'SERVICEABLE' && (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[9px] font-extrabold text-emerald-800 ring-1 ring-emerald-300">
+                                TAG HIJAU • SERVICEABLE
+                              </span>
+                            )}
+                            {cond === 'QUARANTINE' && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-extrabold text-amber-900 ring-1 ring-amber-300">
+                                KARANTINA • QUARANTINE
+                              </span>
+                            )}
+                            {cond === 'UNSERVICEABLE' && (
+                              <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[9px] font-extrabold text-rose-800 ring-1 ring-rose-300">
+                                TAG MERAH • U/S
+                              </span>
+                            )}
+                          </div>
+                          {(sp.coc_number || sp.batch_lot_no) && (
+                            <p className="mt-0.5 font-mono text-[10px] text-slate-500">
+                              {sp.coc_number ? `CoC: ${sp.coc_number}` : ''}
+                              {sp.coc_number && sp.batch_lot_no ? ' • ' : ''}
+                              {sp.batch_lot_no ? `Lot: ${sp.batch_lot_no}` : ''}
+                            </p>
+                          )}
+                          {sp.shelf_life_until && (
+                            <p
+                              className={`mt-0.5 font-mono text-[10px] font-bold ${
+                                sp.shelf_life_status === 'EXPIRED'
+                                  ? 'text-rose-700'
+                                  : sp.shelf_life_status === 'EXPIRING_SOON'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              Shelf-Life: {formatDate(sp.shelf_life_until)}
+                              {sp.shelf_life_status === 'EXPIRED' ? ' (EXPIRED!)' : sp.shelf_life_status === 'EXPIRING_SOON' ? ` (H-${sp.shelf_life_days_remaining})` : ''}
+                            </p>
+                          )}
+                        </td>
+                        <td className="max-w-[200px] px-3 py-2">
                           {(sp.expected_life_days || 0) > 0 ? (
                             <>
                               <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-amber-200">
@@ -759,11 +886,27 @@ export function PartsPage() {
                           </span>
                           <p className="text-[10px] text-slate-400">Min: {sp.min_stock}</p>
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2 font-mono text-slate-700">
-                          {formatCurrency(sp.unit_price)}
-                        </td>
                         <td className="whitespace-nowrap px-3 py-2 text-right">
                           <div className="inline-flex items-center gap-1">
+                            {cond === 'QUARANTINE' && canInspectAmo && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInspectSp(sp);
+                                  setInspectSpForm({
+                                    coc_number: sp.coc_number || `COC-AN-${new Date().getFullYear()}-${String(sp.id).padStart(4, '0')}`,
+                                    batch_lot_no: sp.batch_lot_no || '',
+                                    shelf_life_until: sp.shelf_life_until || '',
+                                    amo_condition: 'SERVICEABLE',
+                                    notes: sp.notes || '',
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-emerald-700"
+                                title="Incoming Inspection — Loloskan ke Tag Hijau (Serviceable)"
+                              >
+                                <ShieldCheck className="h-3 w-3" /> Inspeksi QA
+                              </button>
+                            )}
                             {canEdit && (
                               <button
                                 type="button"
@@ -815,6 +958,7 @@ export function PartsPage() {
             }}
             label="suku cadang"
           />
+        </div>
         </div>
       )}
 
@@ -1095,6 +1239,50 @@ export function PartsPage() {
               <label className="mb-1 block text-xs font-semibold text-slate-700">Harga Satuan (Rp)</label>
               <input type="number" min="0" value={spForm.unit_price} onChange={(e) => setSpForm({ ...spForm, unit_price: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
             </div>
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3.5 sm:col-span-2">
+              <p className="mb-2 text-xs font-bold text-emerald-950">Tagging Gudang AMO, Batch/CoC &amp; Shelf-Life</p>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Status Tag AMO</label>
+                  <select
+                    value={spForm.amo_condition}
+                    onChange={(e) => setSpForm({ ...spForm, amo_condition: e.target.value as PartAmoCondition })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold"
+                  >
+                    <option value="SERVICEABLE">Tag Hijau — SERVICEABLE (Siap Pasang)</option>
+                    <option value="QUARANTINE">Karantina — QUARANTINE (Menunggu Incoming QA)</option>
+                    <option value="UNSERVICEABLE">Tag Merah — UNSERVICEABLE / Repairable</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">No. CoC / Form 1</label>
+                  <input
+                    value={spForm.coc_number}
+                    onChange={(e) => setSpForm({ ...spForm, coc_number: e.target.value })}
+                    placeholder="COC-AN-2026-0001"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">No. Batch / Lot Pabrikan</label>
+                  <input
+                    value={spForm.batch_lot_no}
+                    onChange={(e) => setSpForm({ ...spForm, batch_lot_no: e.target.value })}
+                    placeholder="LOT-2026-001"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">Shelf-Life s/d (Baterai/Sealant/Kapasitor)</label>
+                  <input
+                    type="date"
+                    value={spForm.shelf_life_until}
+                    onChange={(e) => setSpForm({ ...spForm, shelf_life_until: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
             <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 sm:col-span-2">
               <p className="mb-2 text-xs font-bold text-amber-900">Benchmark Durability &amp; Reminder Default</p>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1123,6 +1311,76 @@ export function PartsPage() {
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <button type="button" onClick={() => setSpModal(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">Batal</button>
             <button type="submit" disabled={saving} className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white">Simpan Suku Cadang</button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* AMO Incoming Inspection Modal */}
+      <Modal
+        open={Boolean(inspectSp)}
+        onClose={() => setInspectSp(null)}
+        title={`Incoming Inspection QA — ${inspectSp?.part_code || ''}`}
+        subtitle={inspectSp?.name}
+        size="md"
+      >
+        <form onSubmit={handleIncomingInspect} className="space-y-3">
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">Keputusan Inspeksi AMO *</label>
+            <select
+              value={inspectSpForm.amo_condition}
+              onChange={(e) => setInspectSpForm({ ...inspectSpForm, amo_condition: e.target.value as PartAmoCondition })}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-bold"
+            >
+              <option value="SERVICEABLE">LOLOS → Tag Hijau (SERVICEABLE / Siap Pasang)</option>
+              <option value="UNSERVICEABLE">TOLAK → Tag Merah (UNSERVICEABLE / Retur)</option>
+              <option value="QUARANTINE">Tahan di Karantina (QUARANTINE)</option>
+            </select>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">No. Certificate of Conformance (CoC / Form 1) *</label>
+            <input
+              required={inspectSpForm.amo_condition === 'SERVICEABLE'}
+              value={inspectSpForm.coc_number}
+              onChange={(e) => setInspectSpForm({ ...inspectSpForm, coc_number: e.target.value })}
+              placeholder="COC-AN-2026-0001"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">No. Batch / Lot</label>
+              <input
+                value={inspectSpForm.batch_lot_no}
+                onChange={(e) => setInspectSpForm({ ...inspectSpForm, batch_lot_no: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Shelf-Life s/d</label>
+              <input
+                type="date"
+                value={inspectSpForm.shelf_life_until}
+                onChange={(e) => setInspectSpForm({ ...inspectSpForm, shelf_life_until: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-slate-700">Catatan Incoming Inspection</label>
+            <input
+              value={inspectSpForm.notes}
+              onChange={(e) => setInspectSpForm({ ...inspectSpForm, notes: e.target.value })}
+              placeholder="Fisik mulus, segel pabrikan utuh, dokumen CoC terverifikasi."
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setInspectSp(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
+              Batal
+            </button>
+            <button type="submit" disabled={saving} className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-700">
+              {saving ? 'Menyimpan...' : 'Simpan Hasil Inspeksi QA'}
+            </button>
           </div>
         </form>
       </Modal>

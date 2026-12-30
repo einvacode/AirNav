@@ -3,12 +3,38 @@ import { db } from '../db.js';
 import { requireAuth, requireRole } from '../auth.js';
 import { calcNextServiceDue, enrichDurability } from '../durability.js';
 import { hasBranchAccess, resolveBranchScope, resolveTargetBranchId } from '../tenant.js';
+import { logAudit } from '../audit.js';
 
 const router = express.Router();
 
-// GET /api/parts (Tenant-scoped spare part inventory with optional server-side pagination)
+function enrichSparePartAmo(sp) {
+  if (!sp) return sp;
+  const shelf = sp.shelf_life_until ? String(sp.shelf_life_until).slice(0, 10) : '';
+  let shelf_life_status = 'NONE';
+  let shelf_life_days_remaining = null;
+  if (shelf) {
+    const dt = new Date(shelf + 'T00:00:00');
+    if (!Number.isNaN(dt.getTime())) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      const days = Math.round((dt.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+      shelf_life_days_remaining = days;
+      if (days < 0) shelf_life_status = 'EXPIRED';
+      else if (days <= 60) shelf_life_status = 'EXPIRING_SOON';
+      else shelf_life_status = 'VALID';
+    }
+  }
+  return {
+    ...sp,
+    amo_condition: sp.amo_condition || 'SERVICEABLE',
+    shelf_life_status,
+    shelf_life_days_remaining,
+  };
+}
+
+// GET /api/parts (Tenant-scoped spare part inventory with AMO condition & shelf-life)
 router.get('/', requireAuth, (req, res) => {
-  const { search = '', category = '', low_stock = '', page, limit } = req.query;
+  const { search = '', category = '', low_stock = '', amo_condition = '', page, limit } = req.query;
   const branchScope = resolveBranchScope(req);
   const conditions = [];
   const params = [];
@@ -18,9 +44,9 @@ router.get('/', requireAuth, (req, res) => {
     params.push(branchScope);
   }
   if (search) {
-    conditions.push('(sp.part_code LIKE ? OR sp.part_number LIKE ? OR sp.name LIKE ? OR sp.brand LIKE ? OR sp.compatible_equipment LIKE ? OR sp.storage_location LIKE ?)');
+    conditions.push('(sp.part_code LIKE ? OR sp.part_number LIKE ? OR sp.name LIKE ? OR sp.brand LIKE ? OR sp.compatible_equipment LIKE ? OR sp.storage_location LIKE ? OR sp.coc_number LIKE ? OR sp.batch_lot_no LIKE ?)');
     const q = `%${search}%`;
-    params.push(q, q, q, q, q, q);
+    params.push(q, q, q, q, q, q, q, q);
   }
   if (category && category !== 'ALL') {
     conditions.push('sp.category = ?');
@@ -28,6 +54,14 @@ router.get('/', requireAuth, (req, res) => {
   }
   if (low_stock === '1' || low_stock === 'true') {
     conditions.push('sp.stock_qty <= sp.min_stock');
+  }
+  if (amo_condition && amo_condition !== 'ALL') {
+    if (amo_condition === 'SHELF_ALERT') {
+      conditions.push("sp.shelf_life_until != '' AND date(sp.shelf_life_until, '-60 days') <= date('now', 'localtime')");
+    } else {
+      conditions.push('sp.amo_condition = ?');
+      params.push(amo_condition);
+    }
   }
 
   const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -46,17 +80,35 @@ router.get('/', requireAuth, (req, res) => {
     FROM spare_parts sp
     LEFT JOIN branches b ON b.id = sp.branch_id
     ${where}
-    ORDER BY (CASE WHEN sp.stock_qty <= sp.min_stock THEN 0 ELSE 1 END), sp.category ASC, sp.part_code ASC
+    ORDER BY (CASE WHEN sp.amo_condition = 'QUARANTINE' THEN 0 WHEN sp.stock_qty <= sp.min_stock THEN 1 ELSE 2 END), sp.category ASC, sp.part_code ASC
   `;
-  const rows = isPaginated
+  const rows = (isPaginated
     ? db.prepare(`${baseSql} LIMIT ? OFFSET ?`).all(...params, limitNum, offset)
-    : db.prepare(baseSql).all(...params);
+    : db.prepare(baseSql).all(...params)
+  ).map(enrichSparePartAmo);
 
   if (isPaginated) {
+    const scopeWhere = branchScope ? 'WHERE branch_id = ?' : '';
+    const scopeParams = branchScope ? [branchScope] : [];
+    const amoSum = db.prepare(`
+      SELECT
+        SUM(CASE WHEN amo_condition = 'SERVICEABLE' THEN 1 ELSE 0 END) AS serviceable,
+        SUM(CASE WHEN amo_condition = 'QUARANTINE' THEN 1 ELSE 0 END) AS quarantine,
+        SUM(CASE WHEN amo_condition = 'UNSERVICEABLE' THEN 1 ELSE 0 END) AS unserviceable,
+        SUM(CASE WHEN shelf_life_until != '' AND date(shelf_life_until, '-60 days') <= date('now', 'localtime') THEN 1 ELSE 0 END) AS shelf_alert
+      FROM spare_parts ${scopeWhere}
+    `).get(...scopeParams);
+
     return res.json({
       items: rows,
       total,
       low_total: lowTotal,
+      amo_summary: {
+        serviceable: Number(amoSum?.serviceable || 0),
+        quarantine: Number(amoSum?.quarantine || 0),
+        unserviceable: Number(amoSum?.unserviceable || 0),
+        shelf_alert: Number(amoSum?.shelf_alert || 0),
+      },
       page: pageNum,
       limit: limitNum,
       total_pages: Math.max(1, Math.ceil(total / limitNum)),
@@ -79,12 +131,14 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
   try {
     db.exec('BEGIN');
     const stockQty = Math.max(0, Number(b.stock_qty) || 0);
+    const amoCond = ['SERVICEABLE', 'QUARANTINE', 'UNSERVICEABLE'].includes(b.amo_condition) ? b.amo_condition : 'SERVICEABLE';
     const info = db.prepare(`
       INSERT INTO spare_parts (
         branch_id, part_code, part_number, name, category, brand, compatible_equipment,
         storage_location, stock_qty, min_stock, unit, unit_price,
-        expected_life_days, reminder_before_days, durability_notes, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        expected_life_days, reminder_before_days, durability_notes, notes,
+        amo_condition, batch_lot_no, coc_number, shelf_life_until
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       targetBranchId,
       String(b.part_code).trim().toUpperCase(),
@@ -101,7 +155,11 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       Math.max(0, Number(b.expected_life_days) || 0),
       Math.max(1, Number(b.reminder_before_days) || 30),
       b.durability_notes || '',
-      b.notes || ''
+      b.notes || '',
+      amoCond,
+      String(b.batch_lot_no || '').trim(),
+      String(b.coc_number || '').trim(),
+      String(b.shelf_life_until || '').trim()
     );
     if (stockQty > 0) {
       db.prepare(`
@@ -110,7 +168,16 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       `).run(info.lastInsertRowid, stockQty, req.user.id);
     }
     db.exec('COMMIT');
-    const created = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(info.lastInsertRowid);
+    const created = enrichSparePartAmo(db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(info.lastInsertRowid));
+    logAudit(req, {
+      branchId: targetBranchId,
+      action: 'CREATE',
+      entityType: 'spare_part',
+      entityId: created.id,
+      entityCode: created.part_code,
+      summary: `Mendaftarkan spare part ${created.part_code} — ${created.name} (Tag AMO: ${created.amo_condition}, CoC: ${created.coc_number || '-'}).`,
+      after: { part_code: created.part_code, amo_condition: created.amo_condition, coc_number: created.coc_number, shelf_life_until: created.shelf_life_until },
+    });
     res.status(201).json(created);
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
@@ -131,13 +198,18 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
   }
 
   const b = req.body || {};
+  const nextAmoCond = ['SERVICEABLE', 'QUARANTINE', 'UNSERVICEABLE'].includes(b.amo_condition)
+    ? b.amo_condition
+    : (existing.amo_condition || 'SERVICEABLE');
+
   try {
     db.prepare(`
       UPDATE spare_parts SET
         part_code = ?, part_number = ?, name = ?, category = ?, brand = ?,
         compatible_equipment = ?, storage_location = ?, min_stock = ?, unit = ?,
         unit_price = ?, expected_life_days = ?, reminder_before_days = ?, durability_notes = ?,
-        notes = ?, updated_at = datetime('now', 'localtime')
+        notes = ?, amo_condition = ?, batch_lot_no = ?, coc_number = ?, shelf_life_until = ?,
+        updated_at = datetime('now', 'localtime')
       WHERE id = ?
     `).run(
       b.part_code ? String(b.part_code).trim().toUpperCase() : existing.part_code,
@@ -154,9 +226,13 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
       b.reminder_before_days !== undefined ? Math.max(1, Number(b.reminder_before_days) || 30) : (existing.reminder_before_days || 30),
       b.durability_notes !== undefined ? b.durability_notes : (existing.durability_notes || ''),
       b.notes ?? existing.notes,
+      nextAmoCond,
+      b.batch_lot_no !== undefined ? String(b.batch_lot_no).trim() : (existing.batch_lot_no || ''),
+      b.coc_number !== undefined ? String(b.coc_number).trim() : (existing.coc_number || ''),
+      b.shelf_life_until !== undefined ? String(b.shelf_life_until).trim() : (existing.shelf_life_until || ''),
       id
     );
-    const updated = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id);
+    const updated = enrichSparePartAmo(db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id));
     res.json(updated);
   } catch (err) {
     if (String(err.message).includes('UNIQUE')) {
@@ -164,6 +240,56 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
     }
     res.status(500).json({ error: err.message });
   }
+});
+
+// POST /api/parts/:id/incoming-inspect (AMO Incoming Inspection — Release QUARANTINE -> SERVICEABLE Tag Hijau)
+router.post('/:id/incoming-inspect', requireAuth, (req, res) => {
+  const canInspect =
+    ['hq_admin', 'branch_admin', 'branch_lead'].includes(req.user.role) || Number(req.user.inspector_auth) === 1;
+  if (!canInspect) {
+    return res.status(403).json({ error: 'Hanya Inspector / Admin / Pimpinan Cabang yang dapat meloloskan Incoming Inspection.' });
+  }
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Spare part tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) {
+    return res.status(403).json({ error: 'Tidak dapat menginspeksi spare part milik cabang lain.' });
+  }
+
+  const { coc_number, batch_lot_no, shelf_life_until, amo_condition = 'SERVICEABLE', notes } = req.body || {};
+  const nextCond = ['SERVICEABLE', 'UNSERVICEABLE', 'QUARANTINE'].includes(amo_condition) ? amo_condition : 'SERVICEABLE';
+  if (nextCond === 'SERVICEABLE' && !String(coc_number || existing.coc_number || '').trim()) {
+    return res.status(400).json({ error: 'Nomor CoC / Form 1 wajib diisi untuk meloloskan part ke Tag Hijau (SERVICEABLE).' });
+  }
+  const nowIso = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare(`
+    UPDATE spare_parts
+    SET amo_condition = ?, coc_number = ?, batch_lot_no = ?, shelf_life_until = ?,
+        incoming_inspected_by = ?, incoming_inspected_at = ?,
+        notes = ?, updated_at = datetime('now', 'localtime')
+    WHERE id = ?
+  `).run(
+    nextCond,
+    String(coc_number ?? existing.coc_number ?? '').trim(),
+    String(batch_lot_no ?? existing.batch_lot_no ?? '').trim(),
+    String(shelf_life_until ?? existing.shelf_life_until ?? '').trim(),
+    req.user.full_name,
+    nowIso,
+    notes !== undefined ? String(notes) : existing.notes,
+    id
+  );
+  const updated = enrichSparePartAmo(db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(id));
+  logAudit(req, {
+    branchId: existing.branch_id,
+    action: 'INCOMING_INSPECT',
+    entityType: 'spare_part',
+    entityId: id,
+    entityCode: updated.part_code,
+    summary: `Incoming Inspection ${updated.part_code} (${updated.name}): ${existing.amo_condition} → ${updated.amo_condition} (CoC: ${updated.coc_number || '-'}) oleh ${req.user.full_name}.`,
+    before: { amo_condition: existing.amo_condition, coc_number: existing.coc_number },
+    after: { amo_condition: updated.amo_condition, coc_number: updated.coc_number, incoming_inspected_by: updated.incoming_inspected_by },
+  });
+  res.json({ message: `Status AMO spare part diperbarui menjadi ${updated.amo_condition}.`, part: updated });
 });
 
 // POST /api/parts/:id/stock (Restock / Adjust stock)
@@ -433,6 +559,12 @@ router.post('/replacements', requireAuth, requireRole('hq_admin', 'branch_admin'
     if (sparePartId) {
       sp = db.prepare('SELECT * FROM spare_parts WHERE id = ?').get(sparePartId);
       if (sp) {
+        if (sp.amo_condition && sp.amo_condition !== 'SERVICEABLE') {
+          try { db.exec('ROLLBACK'); } catch {}
+          return res.status(400).json({
+            error: `Standar AMO: Suku cadang "${sp.part_code} — ${sp.name}" berstatus ${sp.amo_condition} (bukan Tag Hijau / SERVICEABLE) dan tidak boleh dipasang sebelum lulus Incoming Inspection.`,
+          });
+        }
         if (!partName) partName = sp.name;
         if (!partBrand) partBrand = sp.brand || '';
         if (!partNumber) partNumber = sp.part_number;

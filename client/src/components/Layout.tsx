@@ -20,6 +20,7 @@ import {
   MapPin,
   Smartphone,
   ShieldCheck,
+  Gauge,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ROLE_LABELS } from '../lib/constants';
@@ -65,6 +66,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     { to: '/maintenance', label: 'Riwayat Pemeliharaan', icon: Wrench },
     { to: '/parts', label: 'Ganti Part & Stok', icon: Package },
     { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
+    { to: '/tools', label: 'Alat Ukur & Kalibrasi', icon: Gauge },
     { to: '/qr-labels', label: 'QR Code & Scan', icon: QrCode },
     { to: '/reports', label: 'Laporan PDF / Excel', icon: FileBarChart2 },
     ...(isHq || isBranchAdmin ? [{ to: '/branches', label: 'Cabang / Lokasi', icon: Building2 }] : []),

@@ -8,6 +8,49 @@ export type FrequencyType = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'QUARTERLY' | 'SEMI
 export type DocType = 'FOTO_ALAT' | 'FOTO_KERUSAKAN' | 'FOTO_PERBAIKAN' | 'BERITA_ACARA' | 'MANUAL' | 'KALIBRASI' | 'LAINNYA';
 export type AmoStatus = 'OPEN' | 'PENDING_INSPECTION' | 'RELEASED' | 'REJECTED';
 export type AtsepComplianceStatus = 'VALID' | 'EXPIRING_SOON' | 'EXPIRED' | 'NO_LICENSE';
+export type PartAmoCondition = 'SERVICEABLE' | 'QUARANTINE' | 'UNSERVICEABLE';
+export type ToolCategory = 'RF' | 'POWER' | 'OPTICAL' | 'AUDIO' | 'GENERAL';
+export type ToolCalStatus = 'VALID' | 'DUE_SOON' | 'EXPIRED' | 'IN_CALIBRATION' | 'OUT_OF_SERVICE';
+
+export interface ToolUsedSnapshot {
+  id: number;
+  tool_code: string;
+  name: string;
+  serial_number: string;
+  cert_number: string;
+  next_cal_due: string;
+}
+
+export interface TaskMeasurementRow {
+  param: string;
+  unit: string;
+  tolerance: string;
+  as_found: string;
+  as_left: string;
+  result: 'PASS' | 'FAIL' | 'NA';
+}
+
+export interface TestEquipment {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
+  tool_code: string;
+  name: string;
+  category: ToolCategory;
+  brand: string;
+  model: string;
+  serial_number: string;
+  location: string;
+  calibration_lab: string;
+  cert_number: string;
+  last_cal_date: string | null;
+  next_cal_due: string | null;
+  status: 'ACTIVE' | 'IN_CALIBRATION' | 'OUT_OF_SERVICE';
+  notes: string;
+  cal_status: ToolCalStatus;
+  cal_days_remaining: number | null;
+}
 
 export interface Branch {
   id: number;
@@ -142,6 +185,9 @@ export interface MaintenanceLog {
   inspection_notes?: string;
   is_locked?: number;
   created_by?: number | null;
+  doc_reference?: string;
+  tools_used?: ToolUsedSnapshot[];
+  task_measurements?: TaskMeasurementRow[];
 }
 
 export interface SparePart {
@@ -163,6 +209,14 @@ export interface SparePart {
   expected_life_days?: number;
   reminder_before_days?: number;
   durability_notes?: string;
+  amo_condition?: PartAmoCondition;
+  batch_lot_no?: string;
+  coc_number?: string;
+  shelf_life_until?: string;
+  shelf_life_status?: 'VALID' | 'EXPIRING_SOON' | 'EXPIRED' | 'NONE';
+  shelf_life_days_remaining?: number | null;
+  incoming_inspected_by?: string;
+  incoming_inspected_at?: string | null;
   notes: string;
   updated_at: string;
   usage_count?: number;
@@ -280,6 +334,12 @@ export interface PaginatedResponse<T> {
     pending_inspection: number;
     released: number;
     rejected: number;
+  };
+  amo_summary?: {
+    serviceable: number;
+    quarantine: number;
+    unserviceable: number;
+    shelf_alert: number;
   };
 }
 

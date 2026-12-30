@@ -42,6 +42,7 @@ const TABLES_IN_ORDER = [
   'part_replacements',
   'stock_movements',
   'attachments',
+  'test_equipment',
   'audit_logs',
 ];
 

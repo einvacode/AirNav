@@ -205,6 +205,26 @@ export function initDatabase() {
       uploaded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS test_equipment (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      tool_code TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'RF' CHECK(category IN ('RF', 'POWER', 'OPTICAL', 'AUDIO', 'GENERAL')),
+      brand TEXT DEFAULT '',
+      model TEXT DEFAULT '',
+      serial_number TEXT DEFAULT '',
+      location TEXT DEFAULT '',
+      calibration_lab TEXT DEFAULT '',
+      cert_number TEXT DEFAULT '',
+      last_cal_date TEXT,
+      next_cal_due TEXT,
+      status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'IN_CALIBRATION', 'OUT_OF_SERVICE')),
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -238,6 +258,7 @@ export function initDatabase() {
   ensureDurabilityAndAllEquipmentPm();
   ensureMultiTenantBranchesAndData();
   ensureAmoPhase1Defaults();
+  ensureAmoPhase2Defaults();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -331,6 +352,19 @@ function runMigrations() {
   addColumnIfMissing('maintenance_logs', "inspection_notes TEXT DEFAULT ''");
   addColumnIfMissing('maintenance_logs', 'is_locked INTEGER NOT NULL DEFAULT 0');
 
+  // AMO Phase 2 — Task Card (As-Found/As-Left), SOP Doc Reference & Test Equipment Traceability
+  addColumnIfMissing('maintenance_logs', "doc_reference TEXT DEFAULT ''");
+  addColumnIfMissing('maintenance_logs', "tools_used_json TEXT DEFAULT '[]'");
+  addColumnIfMissing('maintenance_logs', "task_measurements_json TEXT DEFAULT '[]'");
+
+  // AMO Phase 2 — Spare Part Tagging (Serviceable/Quarantine/Unserviceable), Batch/CoC & Shelf-Life
+  addColumnIfMissing('spare_parts', "amo_condition TEXT NOT NULL DEFAULT 'SERVICEABLE'");
+  addColumnIfMissing('spare_parts', "batch_lot_no TEXT DEFAULT ''");
+  addColumnIfMissing('spare_parts', "coc_number TEXT DEFAULT ''");
+  addColumnIfMissing('spare_parts', "shelf_life_until TEXT DEFAULT ''");
+  addColumnIfMissing('spare_parts', "incoming_inspected_by TEXT DEFAULT ''");
+  addColumnIfMissing('spare_parts', 'incoming_inspected_at TEXT');
+
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_part_rep_due ON part_replacements(next_service_due);
     CREATE INDEX IF NOT EXISTS idx_part_rep_maint ON part_replacements(maintenance_id);
@@ -345,6 +379,8 @@ function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_pm_eq_active_due ON pm_schedules(equipment_id, is_active, next_due_date);
     CREATE INDEX IF NOT EXISTS idx_sp_cat_stock ON spare_parts(category, stock_qty, min_stock);
     CREATE INDEX IF NOT EXISTS idx_sp_branch_cat ON spare_parts(branch_id, category, stock_qty);
+    CREATE INDEX IF NOT EXISTS idx_sp_amo_cond ON spare_parts(amo_condition, shelf_life_until);
+    CREATE INDEX IF NOT EXISTS idx_tools_branch_due ON test_equipment(branch_id, status, next_cal_due);
     CREATE INDEX IF NOT EXISTS idx_users_branch ON users(branch_id);
     CREATE INDEX IF NOT EXISTS idx_users_atsep_valid ON users(atsep_valid_until);
     CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
@@ -1272,5 +1308,83 @@ function ensureAmoPhase1Defaults() {
       INSERT INTO audit_logs (branch_id, branch_code, user_id, username, user_full_name, user_role, action, entity_type, entity_code, summary)
       VALUES (NULL, 'HQ', 1, 'admin', 'Ir. Budi Santoso, M.T.', 'hq_admin', 'SYSTEM_INIT', 'amo', 'AMO-P1', 'Aktivasi Standar Audit AMO Tahap 1 (RTS Release, Lisensi ATSEP CASR 69, Immutable Audit Trail).')
     `).run();
+  }
+}
+
+function ensureAmoPhase2Defaults() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  // 1. Seed realistic CNS-ATM Test & Calibration Equipment per branch (idempotent)
+  const toolCount = db.prepare('SELECT COUNT(*) c FROM test_equipment').get().c;
+  if (toolCount === 0) {
+    const getBranchId = (code) => db.prepare('SELECT id FROM branches WHERE code = ?').get(code)?.id || 1;
+    const bCgk = getBranchId('WIII');
+    const bSub = getBranchId('WARR');
+    const bDps = getBranchId('WADD');
+    const bUpg = getBranchId('WAAA');
+
+    const insTool = db.prepare(`
+      INSERT INTO test_equipment (
+        branch_id, tool_code, name, category, brand, model, serial_number,
+        location, calibration_lab, cert_number, last_cal_date, next_cal_due, status, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insTool.run(bCgk, 'CAL-WIII-001', 'Spectrum Analyzer Handheld 9kHz–8GHz', 'RF', 'Rohde & Schwarz', 'FSH8', 'RS-FSH8-104821', 'Lab CNS JATSC Lt. 1', 'KAN Lab Kalibrasi LIPI/BRIN', 'CERT-KAN-2026-0812', fmt(-110), fmt(255), 'ACTIVE', 'Digunakan untuk pengukuran harmonisa VHF/HF & DVOR.');
+    insTool.run(bCgk, 'CAL-WIII-002', 'RF Directional Wattmeter / Thruline', 'RF', 'Bird Electronic', 'Model 43 + Slug 100C', 'BRD-43-88219', 'Lab CNS JATSC Lt. 1', 'Balai Kalibrasi Fasilitas Penerbangan', 'CERT-BKFP-2026-0411', fmt(-90), fmt(275), 'ACTIVE', 'Pengukuran TX Power & VSWR VHF/UHF.');
+    insTool.run(bCgk, 'CAL-WIII-003', 'Digital Storage Oscilloscope 100MHz', 'GENERAL', 'Tektronix', 'TBS2104B', 'TEK-2104-55019', 'Workshop Elektronika JATSC', 'KAN Lab Kalibrasi', 'CERT-KAN-2026-0119', fmt(-347), fmt(18), 'ACTIVE', 'Segera jadwalkan re-kalibrasi tahunan (H-30).');
+    insTool.run(bCgk, 'CAL-WIII-004', 'Digital Insulation & Grounding Tester', 'POWER', 'Fluke', '1507', 'FLK-1507-33104', 'Ruang Power House JATSC', 'KAN Lab Kalibrasi', 'CERT-KAN-2025-0991', fmt(-380), fmt(-15), 'ACTIVE', 'EXPIRED kalibrasi — dilarang dipakai sampai dikalibrasi ulang!');
+    insTool.run(bSub, 'CAL-WARR-001', 'Site Master Cable & Antenna Analyzer', 'RF', 'Anritsu', 'S331L', 'ANR-331L-77210', 'Lab Teknik Cabang Juanda', 'Balai Kalibrasi Fasilitas Penerbangan', 'CERT-BKFP-2026-0522', fmt(-70), fmt(295), 'ACTIVE', 'Uji return loss & DTF feeder ILS/VHF.');
+    insTool.run(bSub, 'CAL-WARR-002', 'True-RMS Industrial Multimeter', 'POWER', 'Fluke', '87V', 'FLK-87V-61209', 'Lab Teknik Cabang Juanda', 'KAN Lab Kalibrasi', 'CERT-KAN-2026-0210', fmt(-340), fmt(25), 'ACTIVE', 'Mendekati jatuh tempo kalibrasi tahunan.');
+    insTool.run(bDps, 'CAL-WADD-001', 'ILS / VOR / Marker Navigation Test Set', 'RF', 'VIAVI / Aeroflex', 'IFR 4000', 'VVI-4000-29104', 'Lab Navigasi Ngurah Rai', 'Balai Kalibrasi Fasilitas Penerbangan', 'CERT-BKFP-2026-0603', fmt(-50), fmt(315), 'ACTIVE', 'Ground check parameter DDM, SDM & bearing DVOR/ILS.');
+    insTool.run(bUpg, 'CAL-WAAA-001', 'OTDR & Optical Power Meter Dual Wavelength', 'OPTICAL', 'EXFO', 'MaxTester 715B', 'EXF-715B-40912', 'Data Center MATSC', 'KAN Lab Kalibrasi', 'CERT-KAN-2026-0718', fmt(-100), fmt(265), 'ACTIVE', 'Verifikasi fiber optic backbone TopSky-ATC.');
+  }
+
+  // 2. Seed AMO Tagging (CoC, Batch, Shelf-Life, Quarantine sample) on existing spare_parts where empty
+  const needCoC = db.prepare("SELECT COUNT(*) c FROM spare_parts WHERE coc_number != ''").get().c;
+  if (needCoC === 0) {
+    const parts = db.prepare('SELECT id, part_code, name, category, stock_qty FROM spare_parts ORDER BY id ASC').all();
+    const updSp = db.prepare(`
+      UPDATE spare_parts
+      SET amo_condition = ?, batch_lot_no = ?, coc_number = ?, shelf_life_until = ?,
+          incoming_inspected_by = ?, incoming_inspected_at = ?
+      WHERE id = ?
+    `);
+    for (const p of parts) {
+      const lower = String(p.name || '').toLowerCase();
+      const isBattery = lower.includes('baterai') || lower.includes('vrla') || lower.includes('filter');
+      const shelfLife = isBattery ? fmt(45) : ''; // Battery/filter with H-60 shelf-life alert demo!
+      const isQuarantineSample = p.part_code === 'SP-COM-002' || p.part_code === 'SP-SUB-001';
+      const cond = p.stock_qty === 0 ? 'UNSERVICEABLE' : (isQuarantineSample ? 'QUARANTINE' : 'SERVICEABLE');
+      updSp.run(
+        cond,
+        `LOT-2026-${String(p.id).padStart(3, '0')}`,
+        isQuarantineSample ? '' : `COC-AN-2026-${String(p.id).padStart(4, '0')}`,
+        shelfLife,
+        isQuarantineSample ? '' : 'Ir. Hendra Wijaya, M.T.',
+        isQuarantineSample ? null : fmt(-30),
+        p.id
+      );
+    }
+  }
+
+  // 3. Seed sample Task Card (As-Found / As-Left) & Test Equipment link on first maintenance log if empty
+  const sampleLog = db.prepare("SELECT id, task_measurements_json FROM maintenance_logs WHERE work_order_no = 'WO-2026-0211' LIMIT 1").get();
+  if (sampleLog && (!sampleLog.task_measurements_json || sampleLog.task_measurements_json === '[]')) {
+    const tool1 = db.prepare("SELECT id, tool_code, name, serial_number, cert_number, next_cal_due FROM test_equipment WHERE tool_code = 'CAL-WIII-001'").get();
+    const tool2 = db.prepare("SELECT id, tool_code, name, serial_number, cert_number, next_cal_due FROM test_equipment WHERE tool_code = 'CAL-WIII-002'").get();
+    const toolsJson = JSON.stringify([tool1, tool2].filter(Boolean));
+    const taskJson = JSON.stringify([
+      { param: 'RF Carrier Output Power', unit: 'Watt', tolerance: '45 - 55 W', as_found: '49.6', as_left: '50.1', result: 'PASS' },
+      { param: 'Antenna VSWR', unit: 'Ratio', tolerance: '<= 1.50', as_found: '1.18', as_left: '1.15', result: 'PASS' },
+      { param: 'Frequency Stability Error', unit: 'Hz', tolerance: '+/- 100 Hz', as_found: '+18', as_left: '+12', result: 'PASS' },
+      { param: 'DC Backup Supply Voltage', unit: 'V DC', tolerance: '26.5 - 28.5 V', as_found: '27.6', as_left: '27.6', result: 'PASS' },
+    ]);
+    db.prepare(`
+      UPDATE maintenance_logs
+      SET doc_reference = ?, tools_used_json = ?, task_measurements_json = ?
+      WHERE id = ?
+    `).run('AMM-RS-M3TR-4200 Rev. 4.1 / SOP-CNS-VHF-01', toolsJson, taskJson, sampleLog.id);
   }
 }

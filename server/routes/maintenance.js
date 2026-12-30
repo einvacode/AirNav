@@ -4,8 +4,66 @@ import { requireAuth, requireRole } from '../auth.js';
 import { calcNextServiceDue } from '../durability.js';
 import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 import { logAudit } from '../audit.js';
+import { enrichToolCalibration } from './tools.js';
 
 const router = express.Router();
+
+function safeParseJsonArr(str) {
+  try {
+    const v = JSON.parse(str || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function resolveAndValidateToolsUsed(toolIds) {
+  if (!Array.isArray(toolIds) || toolIds.length === 0) return { snapshots: [], error: null };
+  const cleanIds = [...new Set(toolIds.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))];
+  const snapshots = [];
+  for (const tid of cleanIds) {
+    const raw = db.prepare('SELECT * FROM test_equipment WHERE id = ?').get(tid);
+    if (!raw) continue;
+    const tool = enrichToolCalibration(raw);
+    if (tool.cal_status === 'EXPIRED') {
+      return {
+        snapshots: [],
+        error: `Standar AMO: Alat ukur "${tool.tool_code} — ${tool.name}" telah EXPIRED kalibrasi (${tool.next_cal_due}) dan dilarang digunakan! Lakukan kalibrasi ulang terlebih dahulu.`,
+      };
+    }
+    if (tool.cal_status === 'OUT_OF_SERVICE' || tool.cal_status === 'IN_CALIBRATION') {
+      return {
+        snapshots: [],
+        error: `Standar AMO: Alat ukur "${tool.tool_code} — ${tool.name}" sedang berstatus ${tool.cal_status} dan tidak dapat digunakan.`,
+      };
+    }
+    snapshots.push({
+      id: tool.id,
+      tool_code: tool.tool_code,
+      name: tool.name,
+      serial_number: tool.serial_number || '',
+      cert_number: tool.cert_number || '',
+      next_cal_due: tool.next_cal_due || '',
+    });
+  }
+  return { snapshots, error: null };
+}
+
+function sanitizeTaskMeasurements(rows) {
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((r) => r && String(r.param || '').trim())
+    .map((r) => ({
+      param: String(r.param || '').trim(),
+      unit: String(r.unit || '').trim(),
+      tolerance: String(r.tolerance || '').trim(),
+      as_found: String(r.as_found ?? '').trim(),
+      as_left: String(r.as_left ?? '').trim(),
+      result: ['PASS', 'FAIL', 'NA'].includes(String(r.result || '').toUpperCase())
+        ? String(r.result).toUpperCase()
+        : 'PASS',
+    }));
+}
 
 function canInspectAmo(user) {
   if (!user) return false;
@@ -141,7 +199,13 @@ router.get('/', requireAuth, (req, res) => {
 
   const enriched = rows.map((r) => {
     const rpList = partsByMaint.get(r.id) || [];
-    return { ...r, replaced_parts: rpList, parts_replaced_count: rpList.length };
+    return {
+      ...r,
+      replaced_parts: rpList,
+      parts_replaced_count: rpList.length,
+      tools_used: safeParseJsonArr(r.tools_used_json),
+      task_measurements: safeParseJsonArr(r.task_measurements_json),
+    };
   });
 
   if (isPaginated) {
@@ -198,6 +262,28 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
   const techLicenseNo = String(b.technician_license_no || req.user.atsep_license_no || '').trim();
   const amoWarnings = checkAtsepWarnings(req.user, eq.category);
 
+  // AMO Phase 2: Validate calibrated test equipment (blocks EXPIRED / OUT_OF_SERVICE tools!)
+  const { snapshots: toolsUsed, error: toolErr } = resolveAndValidateToolsUsed(b.tools_used_ids);
+  if (toolErr) {
+    return res.status(400).json({ error: toolErr });
+  }
+  const taskMeasurements = sanitizeTaskMeasurements(b.task_measurements);
+  const docReference = String(b.doc_reference || '').trim();
+
+  // AMO Phase 2: Check that inline spare parts from inventory are SERVICEABLE (not QUARANTINE / UNSERVICEABLE)
+  if (Array.isArray(b.part_replacements)) {
+    for (const pr of b.part_replacements) {
+      if (pr.spare_part_id) {
+        const spCheck = db.prepare('SELECT part_code, name, amo_condition FROM spare_parts WHERE id = ?').get(Number(pr.spare_part_id));
+        if (spCheck && spCheck.amo_condition && spCheck.amo_condition !== 'SERVICEABLE') {
+          return res.status(400).json({
+            error: `Standar AMO: Suku cadang "${spCheck.part_code} — ${spCheck.name}" masih berstatus ${spCheck.amo_condition} (bukan Tag Hijau / SERVICEABLE). Selesaikan Incoming Inspection di menu Spare Part terlebih dahulu.`,
+          });
+        }
+      }
+    }
+  }
+
   try {
     db.exec('BEGIN');
 
@@ -206,8 +292,9 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
         equipment_id, schedule_id, work_order_no, type, title, start_date, end_date,
         downtime_minutes, symptoms, root_cause, actions_taken, measurements,
         condition_before, condition_after, technician_name, supervisor_name, cost, notes, created_by,
-        amo_status, technician_user_id, technician_license_no, is_locked
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        amo_status, technician_user_id, technician_license_no, is_locked,
+        doc_reference, tools_used_json, task_measurements_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
     `).run(
       Number(b.equipment_id),
       b.schedule_id ? Number(b.schedule_id) : null,
@@ -230,7 +317,10 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       req.user.id,
       requestedAmoStatus,
       req.user.id,
-      techLicenseNo
+      techLicenseNo,
+      docReference,
+      JSON.stringify(toolsUsed),
+      JSON.stringify(taskMeasurements)
     );
 
     const maintId = info.lastInsertRowid;
@@ -353,7 +443,12 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       after: { work_order_no: workOrderNo, equipment_code: eq.code, type: b.type, amo_status: requestedAmoStatus, technician_license_no: techLicenseNo },
     });
 
-    res.status(201).json({ ...created, amo_warnings: amoWarnings });
+    res.status(201).json({
+      ...created,
+      tools_used: toolsUsed,
+      task_measurements: taskMeasurements,
+      amo_warnings: amoWarnings,
+    });
   } catch (err) {
     try { db.exec('ROLLBACK'); } catch {}
     res.status(500).json({ error: err.message });

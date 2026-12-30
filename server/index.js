@@ -19,6 +19,7 @@ import attachmentsRoutes from './routes/attachments.js';
 import reportsRoutes from './routes/reports.js';
 import backupRoutes, { configureBackupServerRuntime } from './routes/backup.js';
 import auditRoutes from './routes/audit.js';
+import toolsRoutes from './routes/tools.js';
 
 const BOOT_ID = crypto.randomBytes(6).toString('hex');
 const STARTED_AT = new Date().toISOString();
@@ -94,6 +95,7 @@ app.use('/api/attachments', attachmentsRoutes);
 app.use('/api/reports', reportsRoutes);
 app.use('/api/backup', backupRoutes);
 app.use('/api/audit', auditRoutes);
+app.use('/api/tools', toolsRoutes);
 
 // Serve built frontend in production / LAN mode (with PWA-safe cache headers)
 if (fs.existsSync(CLIENT_DIST)) {

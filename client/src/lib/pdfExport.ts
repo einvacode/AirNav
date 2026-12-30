@@ -397,6 +397,7 @@ export async function exportRtsCertificatePdf(log: MaintenanceLog, settings?: Ap
     columnStyles: { 0: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 42 } },
     body: [
       ['Judul Pekerjaan', log.title],
+      ['Ref. Dokumen / SOP', log.doc_reference || '-'],
       ['Gejala / Temuan Awal', log.symptoms || '-'],
       ['Analisis Root Cause', log.root_cause || '-'],
       ['Tindakan Pemeliharaan', log.actions_taken || '-'],
@@ -405,8 +406,63 @@ export async function exportRtsCertificatePdf(log: MaintenanceLog, settings?: Ap
     ],
   });
 
-  // Section 3: Replaced Parts (if any)
+  // Section 2b: Structured Task Card (As-Found vs As-Left) if present
   y = (doc as any).lastAutoTable.finalY + 7;
+  if (log.task_measurements && log.task_measurements.length > 0) {
+    if (y > 235) {
+      doc.addPage();
+      y = 22;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(11, 37, 69);
+    doc.text(`TASK CARD PARAMETER UKUR (AS-FOUND VS AS-LEFT)`, 14, y);
+    autoTable(doc, {
+      startY: y + 3,
+      theme: 'striped',
+      headStyles: { fillColor: [19, 64, 116], fontSize: 7.8, textColor: 255 },
+      styles: { fontSize: 7.8, cellPadding: 2 },
+      head: [['Parameter', 'Satuan', 'Toleransi', 'As-Found', 'As-Left', 'Hasil']],
+      body: log.task_measurements.map((tm) => [
+        tm.param,
+        tm.unit || '-',
+        tm.tolerance || '-',
+        tm.as_found || '-',
+        tm.as_left || '-',
+        tm.result || 'PASS',
+      ]),
+    });
+    y = (doc as any).lastAutoTable.finalY + 7;
+  }
+
+  // Section 2c: Calibrated Test Equipment Traceability if present
+  if (log.tools_used && log.tools_used.length > 0) {
+    if (y > 235) {
+      doc.addPage();
+      y = 22;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(11, 37, 69);
+    doc.text(`ALAT UKUR & TRACEABILITY KALIBRASI (${log.tools_used.length} Unit)`, 14, y);
+    autoTable(doc, {
+      startY: y + 3,
+      theme: 'striped',
+      headStyles: { fillColor: [15, 118, 110], fontSize: 7.8, textColor: 255 },
+      styles: { fontSize: 7.8, cellPadding: 2 },
+      head: [['Kode Alat', 'Nama Alat Ukur', 'Serial Number', 'No. Sertifikat Kalibrasi', 'Berlaku s/d']],
+      body: log.tools_used.map((tl) => [
+        tl.tool_code,
+        tl.name,
+        tl.serial_number || '-',
+        tl.cert_number || '-',
+        formatDate(tl.next_cal_due),
+      ]),
+    });
+    y = (doc as any).lastAutoTable.finalY + 7;
+  }
+
+  // Section 3: Replaced Parts (if any)
   if (log.replaced_parts && log.replaced_parts.length > 0) {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9.5);

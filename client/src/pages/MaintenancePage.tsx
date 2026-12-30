@@ -14,12 +14,14 @@ import {
   Award,
   XCircle,
   AlertTriangle,
+  Gauge,
+  ClipboardCheck,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { AmoStatus, MaintenanceLog, PaginatedResponse, SparePart } from '../types';
+import type { AmoStatus, MaintenanceLog, PaginatedResponse, SparePart, TaskMeasurementRow, TestEquipment } from '../types';
 import { CategoryBadge, MaintTypeBadge, StatusBadge } from '../components/Badges';
-import { AMO_STATUS_META, formatCurrency, formatDateTime } from '../lib/constants';
+import { AMO_STATUS_META, formatCurrency, formatDate, formatDateTime } from '../lib/constants';
 import { exportMaintenanceReportPdf, exportRtsCertificatePdf } from '../lib/pdfExport';
 import { Modal } from '../components/Modal';
 import { Pagination } from '../components/Pagination';
@@ -45,6 +47,9 @@ export function MaintenancePage() {
   const [totalPages, setTotalPages] = useState(1);
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [spareParts, setSpareParts] = useState<SparePart[]>([]);
+  const [availableTools, setAvailableTools] = useState<TestEquipment[]>([]);
+  const [selectedToolIds, setSelectedToolIds] = useState<number[]>([]);
+  const [taskRows, setTaskRows] = useState<TaskMeasurementRow[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [search, setSearch] = useState('');
@@ -70,6 +75,7 @@ export function MaintenancePage() {
     equipment_id: '',
     type: 'PREVENTIVE',
     work_order_no: '',
+    doc_reference: '',
     title: '',
     start_date: new Date().toISOString().slice(0, 16),
     end_date: '',
@@ -120,8 +126,38 @@ export function MaintenancePage() {
   useEffect(() => {
     if (modalOpen) {
       api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
+      api.get<TestEquipment[]>('/tools/options').then(setAvailableTools).catch(() => {});
     }
   }, [modalOpen]);
+
+  const toggleToolSelection = (toolId: number) => {
+    setSelectedToolIds((prev) =>
+      prev.includes(toolId) ? prev.filter((id) => id !== toolId) : [...prev, toolId]
+    );
+  };
+
+  const applyTaskPreset = (preset: 'VHF' | 'NAV' | 'POWER') => {
+    if (preset === 'VHF') {
+      setTaskRows([
+        { param: 'RF Carrier Power Output', unit: 'Watt', tolerance: '45 - 55 W', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Antenna VSWR', unit: 'Ratio', tolerance: '<= 1.50', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Frequency Error', unit: 'Hz', tolerance: '+/- 100 Hz', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'AM Modulation Depth', unit: '%', tolerance: '80 - 90 %', as_found: '', as_left: '', result: 'PASS' },
+      ]);
+    } else if (preset === 'NAV') {
+      setTaskRows([
+        { param: 'Course Alignment / Bearing Error', unit: 'Deg / DDM', tolerance: '<= 1.0 deg', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Modulation 30Hz / 9960Hz', unit: '%', tolerance: '28 - 32 %', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Carrier RF Output Power', unit: 'Watt', tolerance: '90 - 110 W', as_found: '', as_left: '', result: 'PASS' },
+      ]);
+    } else {
+      setTaskRows([
+        { param: 'Output Voltage (L-N / DC Bus)', unit: 'Volt', tolerance: '220V +/- 2%', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Output Frequency', unit: 'Hz', tolerance: '50.0 +/- 0.2 Hz', as_found: '', as_left: '', result: 'PASS' },
+        { param: 'Battery Bank Voltage', unit: 'V DC', tolerance: '535 - 550 V', as_found: '', as_left: '', result: 'PASS' },
+      ]);
+    }
+  };
 
   useEffect(() => {
     if (user?.full_name) {
@@ -139,6 +175,7 @@ export function MaintenancePage() {
         equipment_id: Number(form.equipment_id),
         type: form.type,
         work_order_no: form.work_order_no,
+        doc_reference: form.doc_reference,
         title: form.title,
         start_date: form.start_date,
         end_date: form.end_date || null,
@@ -152,11 +189,15 @@ export function MaintenancePage() {
         supervisor_name: form.supervisor_name,
         cost: Number(form.cost) || 0,
         notes: form.notes,
+        tools_used_ids: selectedToolIds,
+        task_measurements: taskRows,
         part_replacements: serializePartDrafts(inlineParts),
       });
 
       setModalOpen(false);
       setInlineParts([]);
+      setSelectedToolIds([]);
+      setTaskRows([]);
       setBannerMsg(`Log pemeliharaan ${created.work_order_no || ''} tersimpan (Status AMO: Menunggu Verifikasi RTS).`);
       if (Array.isArray(created.amo_warnings) && created.amo_warnings.length > 0) {
         setBannerWarn(created.amo_warnings);
@@ -165,6 +206,7 @@ export function MaintenancePage() {
         ...f,
         title: '',
         work_order_no: '',
+        doc_reference: '',
         symptoms: '',
         root_cause: '',
         actions_taken: '',
@@ -591,6 +633,77 @@ export function MaintenancePage() {
                                   <strong className="text-sky-800">Parameter Ukur:</strong> {m.measurements}
                                 </div>
                               )}
+                              {m.doc_reference && (
+                                <div className="text-[11px] text-slate-600 md:col-span-2">
+                                  <strong className="text-slate-500">Ref. Dokumen / SOP &amp; Revisi:</strong>{' '}
+                                  <span className="font-mono font-semibold text-[#0B2545]">{m.doc_reference}</span>
+                                </div>
+                              )}
+                              {m.task_measurements && m.task_measurements.length > 0 && (
+                                <div className="rounded-lg border border-sky-200 bg-white p-2.5 md:col-span-2">
+                                  <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold text-[#0B2545]">
+                                    <ClipboardCheck className="h-3.5 w-3.5 text-sky-600" />
+                                    Task Card Parameter (As-Found vs As-Left) — {m.task_measurements.length} Item
+                                  </p>
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-left text-[10px]">
+                                      <thead>
+                                        <tr className="border-b border-slate-200 bg-slate-50 font-bold uppercase text-slate-500">
+                                          <th className="px-2 py-1">Parameter</th>
+                                          <th className="px-2 py-1">Toleransi</th>
+                                          <th className="px-2 py-1">As-Found</th>
+                                          <th className="px-2 py-1">As-Left</th>
+                                          <th className="px-2 py-1 text-center">Hasil</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100 font-mono">
+                                        {m.task_measurements.map((tm, i) => (
+                                          <tr key={i}>
+                                            <td className="px-2 py-1 font-sans font-semibold text-slate-800">
+                                              {tm.param} {tm.unit ? <span className="text-slate-400">({tm.unit})</span> : ''}
+                                            </td>
+                                            <td className="px-2 py-1 text-slate-500">{tm.tolerance || '-'}</td>
+                                            <td className="px-2 py-1 text-amber-800">{tm.as_found || '-'}</td>
+                                            <td className="px-2 py-1 font-bold text-sky-800">{tm.as_left || '-'}</td>
+                                            <td className="px-2 py-1 text-center">
+                                              <span
+                                                className={`rounded px-1.5 py-0.5 font-sans text-[9px] font-extrabold ${
+                                                  tm.result === 'PASS'
+                                                    ? 'bg-emerald-100 text-emerald-800'
+                                                    : tm.result === 'FAIL'
+                                                      ? 'bg-rose-100 text-rose-700'
+                                                      : 'bg-slate-100 text-slate-600'
+                                                }`}
+                                              >
+                                                {tm.result}
+                                              </span>
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              )}
+                              {m.tools_used && m.tools_used.length > 0 && (
+                                <div className="rounded-lg border border-teal-200 bg-teal-50/50 p-2.5 md:col-span-2">
+                                  <p className="mb-1.5 flex items-center gap-1.5 text-[11px] font-bold text-teal-900">
+                                    <Gauge className="h-3.5 w-3.5 text-teal-700" />
+                                    Traceability Alat Ukur &amp; Kalibrasi ({m.tools_used.length} Unit):
+                                  </p>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {m.tools_used.map((tl, i) => (
+                                      <div key={tl.id || i} className="rounded bg-white px-2.5 py-1 text-[10px] ring-1 ring-teal-200">
+                                        <span className="font-mono font-bold text-[#0B2545]">{tl.tool_code}</span>{' '}
+                                        <span className="font-semibold text-slate-700">{tl.name}</span>
+                                        <span className="ml-1.5 font-mono text-slate-500">
+                                          (S/N: {tl.serial_number || '-'} • Cert: {tl.cert_number || '-'} • s/d {formatDate(tl.next_cal_due)})
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                               {m.replaced_parts && m.replaced_parts.length > 0 && (
                                 <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 p-2.5 md:col-span-2">
                                   <p className="mb-1.5 text-[11px] font-bold text-indigo-900">
@@ -804,6 +917,186 @@ export function MaintenancePage() {
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
               />
             </div>
+            <div className="sm:col-span-3">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                Referensi Dokumen / Manual / SOP &amp; Revisi (Standar AMO)
+              </label>
+              <input
+                value={form.doc_reference}
+                onChange={(e) => setForm({ ...form, doc_reference: e.target.value })}
+                placeholder="Contoh: AMM-RS-M3TR-4200 Rev. 4.1 / SOP-CNS-VHF-01"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          {/* AMO Phase 2: Calibrated Test Equipment Picker */}
+          <div className="rounded-xl border border-teal-200 bg-teal-50/40 p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 text-xs font-bold text-teal-950">
+                <Gauge className="h-4 w-4 text-teal-700" />
+                Alat Ukur &amp; Kalibrasi yang Dipakai ({selectedToolIds.length} dipilih)
+              </p>
+              <span className="text-[10px] text-teal-800">Alat ukur EXPIRED otomatis dikunci sesuai standar AMO</span>
+            </div>
+            {availableTools.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Belum ada alat ukur terdaftar di cabang ini.</p>
+            ) : (
+              <div className="grid max-h-36 grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+                {availableTools.map((tl) => {
+                  const blocked = tl.cal_status === 'EXPIRED' || tl.cal_status === 'OUT_OF_SERVICE' || tl.cal_status === 'IN_CALIBRATION';
+                  const checked = selectedToolIds.includes(tl.id);
+                  return (
+                    <label
+                      key={tl.id}
+                      className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] transition ${
+                        blocked
+                          ? 'cursor-not-allowed border-rose-200 bg-rose-50/70 opacity-75'
+                          : checked
+                            ? 'cursor-pointer border-teal-500 bg-white ring-1 ring-teal-400'
+                            : 'cursor-pointer border-slate-200 bg-white hover:border-teal-300'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={blocked}
+                        checked={checked}
+                        onChange={() => toggleToolSelection(tl.id)}
+                        className="mt-0.5"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-bold text-slate-800">
+                          <span className="font-mono text-[#0B2545]">{tl.tool_code}</span> — {tl.name}
+                        </p>
+                        <p className="truncate font-mono text-[10px] text-slate-500">
+                          S/N: {tl.serial_number || '-'} •{' '}
+                          {blocked ? (
+                            <span className="font-bold text-rose-700">{tl.cal_status} (DILARANG PAKAI)</span>
+                          ) : (
+                            <span className={tl.cal_status === 'DUE_SOON' ? 'font-bold text-amber-700' : 'text-emerald-700'}>
+                              Valid s/d {formatDate(tl.next_cal_due)}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* AMO Phase 2: Task Card Checklist As-Found vs As-Left */}
+          <div className="rounded-xl border border-sky-200 bg-sky-50/40 p-3.5">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 text-xs font-bold text-[#0B2545]">
+                <ClipboardCheck className="h-4 w-4 text-sky-700" />
+                Task Card Parameter Ukur (As-Found vs As-Left)
+              </p>
+              <div className="flex flex-wrap gap-1">
+                <button type="button" onClick={() => applyTaskPreset('VHF')} className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-sky-800 ring-1 ring-sky-200 hover:bg-sky-100">
+                  + Preset VHF/RF
+                </button>
+                <button type="button" onClick={() => applyTaskPreset('NAV')} className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-indigo-800 ring-1 ring-indigo-200 hover:bg-indigo-100">
+                  + Preset DVOR/ILS
+                </button>
+                <button type="button" onClick={() => applyTaskPreset('POWER')} className="rounded bg-white px-2 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-amber-200 hover:bg-amber-100">
+                  + Preset UPS/Power
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTaskRows([...taskRows, { param: '', unit: '', tolerance: '', as_found: '', as_left: '', result: 'PASS' }])
+                  }
+                  className="rounded bg-[#0B2545] px-2 py-0.5 text-[10px] font-bold text-white hover:bg-[#134074]"
+                >
+                  + Baris
+                </button>
+              </div>
+            </div>
+            {taskRows.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                Opsional: klik salah satu preset di atas atau "+ Baris" untuk mencatat parameter As-Found &amp; As-Left terstruktur.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {taskRows.map((row, idx) => (
+                  <div key={idx} className="grid grid-cols-12 gap-1.5 rounded-lg bg-white p-1.5 ring-1 ring-slate-200">
+                    <input
+                      value={row.param}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], param: e.target.value };
+                        setTaskRows(copy);
+                      }}
+                      placeholder="Parameter"
+                      className="col-span-3 rounded border border-slate-200 px-2 py-1 text-[11px]"
+                    />
+                    <input
+                      value={row.unit}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], unit: e.target.value };
+                        setTaskRows(copy);
+                      }}
+                      placeholder="Satuan"
+                      className="col-span-1 rounded border border-slate-200 px-1.5 py-1 text-[11px]"
+                    />
+                    <input
+                      value={row.tolerance}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], tolerance: e.target.value };
+                        setTaskRows(copy);
+                      }}
+                      placeholder="Toleransi"
+                      className="col-span-2 rounded border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                    />
+                    <input
+                      value={row.as_found}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], as_found: e.target.value };
+                        setTaskRows(copy);
+                      }}
+                      placeholder="As-Found"
+                      className="col-span-2 rounded border border-amber-200 bg-amber-50/30 px-2 py-1 font-mono text-[11px]"
+                    />
+                    <input
+                      value={row.as_left}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], as_left: e.target.value };
+                        setTaskRows(copy);
+                      }}
+                      placeholder="As-Left"
+                      className="col-span-2 rounded border border-sky-200 bg-sky-50/30 px-2 py-1 font-mono text-[11px]"
+                    />
+                    <select
+                      value={row.result}
+                      onChange={(e) => {
+                        const copy = [...taskRows];
+                        copy[idx] = { ...copy[idx], result: e.target.value as any };
+                        setTaskRows(copy);
+                      }}
+                      className="col-span-1 rounded border border-slate-200 bg-white px-1 py-1 text-[10px] font-bold"
+                    >
+                      <option value="PASS">PASS</option>
+                      <option value="FAIL">FAIL</option>
+                      <option value="NA">N/A</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setTaskRows(taskRows.filter((_, i) => i !== idx))}
+                      className="col-span-1 flex items-center justify-center rounded text-rose-500 hover:bg-rose-50"
+                      title="Hapus baris"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <MultiPartReplacementInput

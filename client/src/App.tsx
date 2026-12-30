@@ -10,6 +10,7 @@ const EquipmentDetailPage = lazy(() => import('./pages/EquipmentDetailPage').the
 const MaintenancePage = lazy(() => import('./pages/MaintenancePage').then((m) => ({ default: m.MaintenancePage })));
 const PartsPage = lazy(() => import('./pages/PartsPage').then((m) => ({ default: m.PartsPage })));
 const SchedulesPage = lazy(() => import('./pages/SchedulesPage').then((m) => ({ default: m.SchedulesPage })));
+const TestToolsPage = lazy(() => import('./pages/TestToolsPage').then((m) => ({ default: m.TestToolsPage })));
 const QrLabelsPage = lazy(() => import('./pages/QrLabelsPage').then((m) => ({ default: m.QrLabelsPage })));
 const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
 const BranchesPage = lazy(() => import('./pages/BranchesPage').then((m) => ({ default: m.BranchesPage })));
@@ -50,6 +51,7 @@ function AppRoutes() {
           <Route path="/maintenance" element={<MaintenancePage />} />
           <Route path="/parts" element={<PartsPage />} />
           <Route path="/schedules" element={<SchedulesPage />} />
+          <Route path="/tools" element={<TestToolsPage />} />
           <Route path="/qr-labels" element={<QrLabelsPage />} />
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/branches" element={<BranchesPage />} />
