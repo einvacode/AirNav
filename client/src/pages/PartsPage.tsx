@@ -15,10 +15,12 @@ import {
   Trash2,
   Search,
   ShieldCheck,
+  Building2,
+  Send,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { PaginatedResponse, PartAmoCondition, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
+import type { Branch, PaginatedResponse, PartAmoCondition, PartDisposition, PartReason, PartReplacement, SparePart } from '../types';
 import { CategoryBadge } from '../components/Badges';
 import {
   DISPOSITION_LABELS,
@@ -36,13 +38,27 @@ import { Pagination } from '../components/Pagination';
 import { EquipmentPicker } from '../components/EquipmentPicker';
 
 export function PartsPage() {
-  const { canEdit, isAdmin, isHq, activeBranchId, user, settings } = useAuth();
+  const { canEdit, isAdmin, isHq, isHqAdmin, branches, activeBranchId, user, settings } = useAuth();
   const canInspectAmo = Boolean(
     user &&
       (['hq_admin', 'branch_admin', 'branch_lead'].includes(user.role) || Number(user.inspector_auth) === 1)
   );
+  const canRequestFromHq = Boolean(
+    user && !isHq && ['branch_admin', 'branch_lead', 'technician'].includes(user.role)
+  );
   const showBranchBadge = isHq && activeBranchId === 'ALL';
-  const [tab, setTab] = useState<'durability' | 'replacements' | 'inventory'>('durability');
+  const [tab, setTab] = useState<'durability' | 'replacements' | 'inventory' | 'hq_stock'>('durability');
+  const [hqBranch, setHqBranch] = useState<Branch | null>(null);
+  const [hqItems, setHqItems] = useState<SparePart[]>([]);
+  const [hqSummary, setHqSummary] = useState({ total_items: 0, total_units: 0, serviceable: 0, quarantine: 0, low_stock: 0 });
+  const [hqOnlyServiceable, setHqOnlyServiceable] = useState(false);
+  const [reqPart, setReqPart] = useState<SparePart | null>(null);
+  const [reqForm, setReqForm] = useState({
+    quantity: '1',
+    transfer_type: 'PINJAM_PAKAI' as 'PINJAM_PAKAI' | 'MUTASI_PERMANEN',
+    urgency: 'EMERGENCY' as 'EMERGENCY' | 'NORMAL',
+    notes: '',
+  });
 
   // Shared pagination + search per active tab
   const [search, setSearch] = useState('');
@@ -102,6 +118,7 @@ export function PartsPage() {
   });
 
   const [spForm, setSpForm] = useState({
+    branch_id: '',
     part_code: '',
     part_number: '',
     name: '',
@@ -160,6 +177,18 @@ export function PartsPage() {
           setTotalPages(res.total_pages);
         })
         .finally(() => setLoading(false));
+    } else if (tab === 'hq_stock') {
+      const hqs = new URLSearchParams();
+      if (debouncedSearch) hqs.set('search', debouncedSearch);
+      if (hqOnlyServiceable) hqs.set('only_serviceable', '1');
+      api
+        .get<{ hq_branch: Branch | null; items: SparePart[]; summary: typeof hqSummary }>(`/parts/hq-stock?${hqs.toString()}`)
+        .then((res) => {
+          setHqBranch(res.hq_branch);
+          setHqItems(res.items);
+          setHqSummary(res.summary);
+        })
+        .finally(() => setLoading(false));
     } else {
       if (lowOnly) qs.set('low_stock', '1');
       if (amoCondFilter !== 'ALL') qs.set('amo_condition', amoCondFilter);
@@ -178,7 +207,7 @@ export function PartsPage() {
 
   useEffect(() => {
     loadActiveTab();
-  }, [tab, page, limit, debouncedSearch, durabilityFilter, lowOnly, amoCondFilter]);
+  }, [tab, page, limit, debouncedSearch, durabilityFilter, lowOnly, amoCondFilter, hqOnlyServiceable]);
 
   // Initial badge counts
   useEffect(() => {
@@ -189,6 +218,13 @@ export function PartsPage() {
     api
       .get<PaginatedResponse<PartReplacement>>('/parts/durability/reminders?page=1&limit=1')
       .then((r) => setDurabilityAlertCount(r.alert_total ?? 0))
+      .catch(() => {});
+    api
+      .get<{ hq_branch: Branch | null; items: SparePart[]; summary: typeof hqSummary }>('/parts/hq-stock')
+      .then((r) => {
+        setHqBranch(r.hq_branch);
+        setHqSummary(r.summary);
+      })
       .catch(() => {});
   }, []);
 
@@ -204,11 +240,50 @@ export function PartsPage() {
     }
   }, [user]);
 
-  const switchTab = (next: 'durability' | 'replacements' | 'inventory') => {
+  const switchTab = (next: 'durability' | 'replacements' | 'inventory' | 'hq_stock') => {
     setTab(next);
     setPage(1);
     setSearch('');
     setDebouncedSearch('');
+  };
+
+  const openRequestFromHq = (sp: SparePart) => {
+    setReqPart(sp);
+    setReqForm({
+      quantity: '1',
+      transfer_type: 'PINJAM_PAKAI',
+      urgency: 'EMERGENCY',
+      notes: `Permintaan dari Gudang Pusat (${hqBranch?.code || 'HQ'}) untuk kebutuhan pemeliharaan cabang ${user?.branch_code || ''}.`,
+    });
+  };
+
+  const handleSubmitHqRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reqPart || !hqBranch) return;
+    setSaving(true);
+    setBannerErr('');
+    try {
+      await api.post('/logistics/transfers', {
+        from_branch_id: hqBranch.id,
+        to_branch_id: user?.branch_id,
+        spare_part_id: reqPart.id,
+        part_name: reqPart.name,
+        part_number: reqPart.part_number,
+        quantity: Math.max(1, Number(reqForm.quantity) || 1),
+        unit: reqPart.unit,
+        transfer_type: reqForm.transfer_type,
+        urgency: reqForm.urgency,
+        notes: reqForm.notes,
+      });
+      setReqPart(null);
+      setBannerMsg(
+        `Permintaan ${reqPart.name} (${reqForm.quantity} ${reqPart.unit}) ke Gudang Pusat (${hqBranch.code}) berhasil diajukan! Pantau status pengiriman di menu RMA, Mutasi & Hour Meter.`
+      );
+    } catch (err: any) {
+      setBannerErr(err.message || 'Gagal mengajukan permintaan ke Gudang Pusat.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const openPreventiveReplace = (oldPart: PartReplacement) => {
@@ -271,10 +346,23 @@ export function PartsPage() {
     }
   };
 
-  const openSpModal = (sp?: SparePart) => {
+  const openSpModal = (sp?: SparePart, forceBranchId?: number) => {
+    const centralBranch = branches.find((b) => Number(b.is_central_warehouse) === 1 || b.code === 'HQ');
+    const defaultBranch =
+      forceBranchId
+        ? String(forceBranchId)
+        : activeBranchId && activeBranchId !== 'ALL'
+          ? activeBranchId
+          : centralBranch
+            ? String(centralBranch.id)
+            : branches[0]
+              ? String(branches[0].id)
+              : '';
+
     if (sp) {
       setEditingSp(sp);
       setSpForm({
+        branch_id: sp.branch_id ? String(sp.branch_id) : defaultBranch,
         part_code: sp.part_code,
         part_number: sp.part_number,
         name: sp.name,
@@ -298,6 +386,7 @@ export function PartsPage() {
     } else {
       setEditingSp(null);
       setSpForm({
+        branch_id: defaultBranch,
         part_code: '',
         part_number: '',
         name: '',
@@ -328,6 +417,7 @@ export function PartsPage() {
     try {
       const payload = {
         ...spForm,
+        branch_id: spForm.branch_id ? Number(spForm.branch_id) : undefined,
         stock_qty: Number(spForm.stock_qty) || 0,
         min_stock: Number(spForm.min_stock) || 1,
         unit_price: Number(spForm.unit_price) || 0,
@@ -480,10 +570,29 @@ export function PartsPage() {
             }`}
           >
             <Package className="h-3.5 w-3.5" />
-            Stok Gudang
+            {isHq ? 'Semua Stok Nasional' : 'Stok Gudang Cabang'}
             {lowCount > 0 && (
               <span className="rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
                 {lowCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTab('hq_stock')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+              tab === 'hq_stock' ? 'bg-indigo-700 text-white' : 'text-indigo-700 hover:bg-indigo-50'
+            }`}
+          >
+            <Building2 className="h-3.5 w-3.5" />
+            Stok Gudang Pusat (HQ)
+            {hqSummary.total_units > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                  tab === 'hq_stock' ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-800'
+                }`}
+              >
+                {hqSummary.total_units}
               </span>
             )}
           </button>
@@ -515,6 +624,16 @@ export function PartsPage() {
                 }}
               />
               Stok Menipis Saja
+            </label>
+          )}
+          {tab === 'hq_stock' && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-emerald-700">
+              <input
+                type="checkbox"
+                checked={hqOnlyServiceable}
+                onChange={(e) => setHqOnlyServiceable(e.target.checked)}
+              />
+              Siap Kirim (Tag Hijau) Saja
             </label>
           )}
           <div className="relative">
@@ -972,6 +1091,198 @@ export function PartsPage() {
         </div>
       )}
 
+      {/* TAB 4: STOK GUDANG PUSAT (HQ BUFFER STOCK — VISIBLE TO ALL BRANCHES & HQ) */}
+      {tab === 'hq_stock' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-gradient-to-r from-[#0B2545] to-[#134074] p-4 text-white shadow-xs">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/15 text-sky-300">
+                <Building2 className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded bg-amber-400/20 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200 ring-1 ring-amber-300/40">
+                    {hqBranch?.code || 'HQ'} · GUDANG PUSAT
+                  </span>
+                  <h2 className="text-sm font-extrabold">{hqBranch?.name || 'Gudang & Workshop Pusat AirNav'}</h2>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-300">
+                  {isHq
+                    ? 'Stok buffer strategis Kantor Pusat untuk distribusi cepat atau pinjam-pakai darurat ke seluruh cabang AirNav.'
+                    : 'Katalog real-time stok buffer Kantor Pusat. Klik "Minta dari Pusat" untuk mengajukan pengiriman darurat atau distribusi ke cabang Anda.'}
+                </p>
+              </div>
+            </div>
+            {isHqAdmin && hqBranch && (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => openSpModal(undefined, hqBranch.id)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-sky-400"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Tambah Stok Pusat
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-3">
+              <p className="text-[10px] font-bold text-slate-500 uppercase">Jenis Spare Part Pusat</p>
+              <p className="mt-0.5 font-mono text-xl font-extrabold text-[#0B2545]">{hqSummary.total_items}</p>
+            </div>
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3">
+              <p className="text-[10px] font-bold text-indigo-700 uppercase">Total Unit Buffer</p>
+              <p className="mt-0.5 font-mono text-xl font-extrabold text-indigo-800">{hqSummary.total_units}</p>
+            </div>
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3">
+              <p className="text-[10px] font-bold text-emerald-700 uppercase">Siap Kirim (Tag Hijau)</p>
+              <p className="mt-0.5 font-mono text-xl font-extrabold text-emerald-800">{hqSummary.serviceable}</p>
+            </div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3">
+              <p className="text-[10px] font-bold text-amber-700 uppercase">Karantina QA Pusat</p>
+              <p className="mt-0.5 font-mono text-xl font-extrabold text-amber-800">{hqSummary.quarantine}</p>
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-xs">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold tracking-wider text-slate-500 uppercase">
+                  <tr>
+                    <th className="px-3 py-2.5">Kode &amp; P/N</th>
+                    <th className="px-3 py-2.5">Nama Spare Part / Merk</th>
+                    <th className="px-3 py-2.5">Kompatibilitas &amp; Rak</th>
+                    <th className="px-3 py-2.5 text-center">Tag AMO</th>
+                    <th className="px-3 py-2.5 text-center">Stok Pusat</th>
+                    <th className="px-3 py-2.5 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-400">Memuat stok Gudang Pusat...</td>
+                    </tr>
+                  ) : hqItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+                        Belum ada data stok di Gudang Pusat sesuai filter ini.
+                      </td>
+                    </tr>
+                  ) : (
+                    hqItems.map((sp) => {
+                      const low = sp.stock_qty <= sp.min_stock;
+                      const cond = sp.amo_condition || 'SERVICEABLE';
+                      const canOrder = cond === 'SERVICEABLE' && sp.stock_qty > 0;
+                      return (
+                        <tr key={sp.id} className="hover:bg-slate-50/80">
+                          <td className="px-3 py-2.5 align-top">
+                            <p className="font-mono font-bold text-[#0B2545]">{sp.part_code}</p>
+                            <p className="font-mono text-[10px] text-slate-500">P/N: {sp.part_number}</p>
+                            <div className="mt-1"><CategoryBadge category={sp.category} /></div>
+                          </td>
+                          <td className="px-3 py-2.5 align-top">
+                            <p className="font-bold text-slate-900">{sp.name}</p>
+                            <p className="text-[11px] text-slate-500">{sp.brand || '-'} · {formatCurrency(sp.unit_price)}</p>
+                            {sp.coc_number && (
+                              <p className="mt-0.5 font-mono text-[10px] text-emerald-700">CoC: {sp.coc_number}</p>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 align-top text-[11px] text-slate-600">
+                            <p>{sp.compatible_equipment || '-'}</p>
+                            <p className="text-[10px] text-slate-400">Lokasi: {sp.storage_location || 'Gudang Pusat'}</p>
+                            {sp.shelf_life_until && (
+                              <p className="text-[10px] font-medium text-amber-700">Shelf-Life: {formatDate(sp.shelf_life_until)}</p>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-center align-top">
+                            <span
+                              className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                cond === 'SERVICEABLE'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : cond === 'QUARANTINE'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-rose-100 text-rose-800'
+                              }`}
+                            >
+                              {cond === 'SERVICEABLE' ? 'TAG HIJAU' : cond === 'QUARANTINE' ? 'KARANTINA' : 'TAG MERAH'}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 text-center align-top">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-xs font-extrabold ${
+                                low ? 'bg-rose-100 text-rose-800' : 'bg-indigo-50 text-indigo-900'
+                              }`}
+                            >
+                              {sp.stock_qty} {sp.unit}
+                            </span>
+                            <p className="mt-0.5 text-[10px] text-slate-400">Min: {sp.min_stock}</p>
+                          </td>
+                          <td className="px-3 py-2.5 text-right align-top">
+                            <div className="flex items-center justify-end gap-1.5">
+                              {canRequestFromHq && (
+                                <button
+                                  type="button"
+                                  disabled={!canOrder}
+                                  onClick={() => openRequestFromHq(sp)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
+                                >
+                                  <Send className="h-3 w-3" /> Minta dari Pusat
+                                </button>
+                              )}
+                              {isHqAdmin && (
+                                <>
+                                  {cond === 'QUARANTINE' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setInspectSp(sp);
+                                        setInspectSpForm({
+                                          amo_condition: 'SERVICEABLE',
+                                          coc_number: sp.coc_number || '',
+                                          batch_lot_no: sp.batch_lot_no || '',
+                                          shelf_life_until: sp.shelf_life_until || '',
+                                          notes: '',
+                                        });
+                                      }}
+                                      className="rounded-lg bg-amber-100 px-2 py-1 text-[10px] font-bold text-amber-900 hover:bg-amber-200"
+                                    >
+                                      Inspeksi QA
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setStockModal(sp);
+                                      setStockForm({ movement_type: 'IN', quantity: '1', notes: '' });
+                                    }}
+                                    className="rounded-lg border border-slate-200 px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-100"
+                                  >
+                                    Stok +/-
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSpModal(sp)}
+                                    className="rounded p-1 text-slate-500 hover:bg-slate-100"
+                                    title="Edit"
+                                  >
+                                    <Edit2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Record Part Replacement Modal */}
       <Modal
         open={repModal}
@@ -1196,6 +1507,22 @@ export function PartsPage() {
       >
         <form onSubmit={handleSaveSparePart} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {isHqAdmin && (
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Lokasi Gudang / Cabang *</label>
+                <select
+                  value={spForm.branch_id}
+                  onChange={(e) => setSpForm({ ...spForm, branch_id: e.target.value })}
+                  className="w-full rounded-lg border border-indigo-200 bg-indigo-50/40 px-3 py-2 text-xs font-semibold text-[#0B2545]"
+                >
+                  {branches.map((b) => (
+                    <option key={b.id} value={String(b.id)}>
+                      {Number(b.is_central_warehouse) === 1 ? `🏢 [${b.code}] ${b.name} (Gudang Pusat)` : `[${b.code}] ${b.name}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="mb-1 block text-xs font-semibold text-slate-700">Kode Part *</label>
               <input required value={spForm.part_code} onChange={(e) => setSpForm({ ...spForm, part_code: e.target.value })} className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
@@ -1459,10 +1786,82 @@ export function PartsPage() {
         entity="spare_parts"
         onClose={() => setImportOpen(false)}
         onImported={() => {
-          setTab('inventory');
+          setTab(isHqAdmin ? 'hq_stock' : 'inventory');
           loadActiveTab();
         }}
       />
+
+      {/* Quick Request Part from Central Warehouse (HQ) Modal */}
+      <Modal
+        open={Boolean(reqPart)}
+        onClose={() => setReqPart(null)}
+        title="Ajukan Permintaan Stok dari Gudang Pusat"
+        subtitle={reqPart ? `${reqPart.part_code} · ${reqPart.name} (Tersedia: ${reqPart.stock_qty} ${reqPart.unit})` : ''}
+      >
+        <form onSubmit={handleSubmitHqRequest} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Jumlah Diminta *</label>
+              <input
+                type="number"
+                min={1}
+                max={reqPart?.stock_qty || 1}
+                required
+                value={reqForm.quantity}
+                onChange={(e) => setReqForm({ ...reqForm, quantity: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Jenis Pengajuan</label>
+              <select
+                value={reqForm.transfer_type}
+                onChange={(e) => setReqForm({ ...reqForm, transfer_type: e.target.value as any })}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              >
+                <option value="PINJAM_PAKAI">Pinjam-Pakai Darurat</option>
+                <option value="MUTASI_PERMANEN">Distribusi / Mutasi Permanen</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Prioritas / Urgensi</label>
+              <select
+                value={reqForm.urgency}
+                onChange={(e) => setReqForm({ ...reqForm, urgency: e.target.value as any })}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              >
+                <option value="EMERGENCY">EMERGENCY (Alat Fault / NOTAM)</option>
+                <option value="NORMAL">NORMAL (Pengisian Buffer Cabang)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Cabang Tujuan</label>
+              <input
+                disabled
+                value={`${user?.branch_code || ''} — ${user?.branch_name || ''}`}
+                className="w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-600"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Alasan / Referensi Alat / NOTAM</label>
+              <textarea
+                rows={2}
+                value={reqForm.notes}
+                onChange={(e) => setReqForm({ ...reqForm, notes: e.target.value })}
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
+            <button type="button" onClick={() => setReqPart(null)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">
+              Batal
+            </button>
+            <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2 text-xs font-bold text-white hover:bg-indigo-700">
+              <Send className="h-3.5 w-3.5" /> {saving ? 'Mengirim...' : 'Kirim Permintaan ke Pusat'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

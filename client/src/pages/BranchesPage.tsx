@@ -15,6 +15,7 @@ const EMPTY_FORM = {
   email: '',
   manager_name: '',
   is_active: 1,
+  is_central_warehouse: 0,
 };
 
 export function BranchesPage() {
@@ -58,6 +59,7 @@ export function BranchesPage() {
       email: b.email || '',
       manager_name: b.manager_name || '',
       is_active: b.is_active ?? 1,
+      is_central_warehouse: b.is_central_warehouse ? 1 : 0,
     });
     setErr('');
     setModalOpen(true);
@@ -126,7 +128,11 @@ export function BranchesPage() {
               <div
                 key={b.id}
                 className={`rounded-2xl border bg-white p-5 shadow-xs ${
-                  (b.equipment_fault || 0) > 0 ? 'border-rose-300 ring-1 ring-rose-100' : 'border-slate-200/80'
+                  Number(b.is_central_warehouse) === 1
+                    ? 'border-indigo-300 ring-1 ring-indigo-100'
+                    : (b.equipment_fault || 0) > 0
+                      ? 'border-rose-300 ring-1 ring-rose-100'
+                      : 'border-slate-200/80'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -135,6 +141,11 @@ export function BranchesPage() {
                       <span className="rounded-md bg-[#0B2545] px-2 py-0.5 font-mono text-xs font-extrabold text-sky-300">
                         {b.code}
                       </span>
+                      {Number(b.is_central_warehouse) === 1 && (
+                        <span className="rounded bg-indigo-100 px-2 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                          GUDANG PUSAT (HQ)
+                        </span>
+                      )}
                       {b.region && (
                         <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-600">
                           {b.region}
@@ -159,35 +170,71 @@ export function BranchesPage() {
                   </div>
 
                   <div className="shrink-0 text-right">
-                    <p className={`font-mono text-2xl font-extrabold ${avail >= 90 ? 'text-emerald-600' : avail >= 75 ? 'text-amber-600' : 'text-rose-600'}`}>
-                      {avail}%
-                    </p>
-                    <p className="text-[10px] text-slate-400">Serviceable</p>
+                    {Number(b.is_central_warehouse) === 1 ? (
+                      <>
+                        <p className="font-mono text-2xl font-extrabold text-indigo-700">
+                          {b.spare_part_units || 0}
+                        </p>
+                        <p className="text-[10px] text-slate-400">Unit Stok Pusat</p>
+                      </>
+                    ) : (
+                      <>
+                        <p className={`font-mono text-2xl font-extrabold ${avail >= 90 ? 'text-emerald-600' : avail >= 75 ? 'text-amber-600' : 'text-rose-600'}`}>
+                          {avail}%
+                        </p>
+                        <p className="text-[10px] text-slate-400">Serviceable</p>
+                      </>
+                    )}
                   </div>
                 </div>
 
                 {/* Live Branch Metrics */}
                 <div className="mt-4 grid grid-cols-4 gap-2 rounded-xl bg-slate-50 p-3 text-center text-xs">
-                  <div>
-                    <p className="font-mono text-sm font-extrabold text-slate-900">{b.equipment_total || 0}</p>
-                    <p className="text-[10px] text-slate-500">Alat Aktif</p>
-                  </div>
-                  <div>
-                    <p className={`font-mono text-sm font-extrabold ${(b.equipment_fault || 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
-                      {b.equipment_fault || 0}
-                    </p>
-                    <p className="text-[10px] text-slate-500">Gangguan</p>
-                  </div>
-                  <div>
-                    <p className={`font-mono text-sm font-extrabold ${(b.pm_overdue || 0) > 0 ? 'text-amber-600' : 'text-slate-700'}`}>
-                      {b.pm_overdue || 0}
-                    </p>
-                    <p className="text-[10px] text-slate-500">PM Telat</p>
-                  </div>
-                  <div>
-                    <p className="font-mono text-sm font-extrabold text-sky-700">{b.user_count || 0}</p>
-                    <p className="text-[10px] text-slate-500">Akun Aktif</p>
-                  </div>
+                  {Number(b.is_central_warehouse) === 1 ? (
+                    <>
+                      <div>
+                        <p className="font-mono text-sm font-extrabold text-indigo-800">{b.spare_part_types || 0}</p>
+                        <p className="text-[10px] text-slate-500">Jenis Part</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-sm font-extrabold text-slate-900">{b.spare_part_units || 0}</p>
+                        <p className="text-[10px] text-slate-500">Total Unit</p>
+                      </div>
+                      <div>
+                        <p className={`font-mono text-sm font-extrabold ${(b.low_stock_count || 0) > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
+                          {b.low_stock_count || 0}
+                        </p>
+                        <p className="text-[10px] text-slate-500">Stok Menipis</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-sm font-extrabold text-sky-700">{b.equipment_total || 0}</p>
+                        <p className="text-[10px] text-slate-500">Alat Workshop</p>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <p className="font-mono text-sm font-extrabold text-slate-900">{b.equipment_total || 0}</p>
+                        <p className="text-[10px] text-slate-500">Alat Aktif</p>
+                      </div>
+                      <div>
+                        <p className={`font-mono text-sm font-extrabold ${(b.equipment_fault || 0) > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          {b.equipment_fault || 0}
+                        </p>
+                        <p className="text-[10px] text-slate-500">Gangguan</p>
+                      </div>
+                      <div>
+                        <p className={`font-mono text-sm font-extrabold ${(b.pm_overdue || 0) > 0 ? 'text-amber-600' : 'text-slate-700'}`}>
+                          {b.pm_overdue || 0}
+                        </p>
+                        <p className="text-[10px] text-slate-500">PM Telat</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-sm font-extrabold text-sky-700">{b.user_count || 0}</p>
+                        <p className="text-[10px] text-slate-500">Akun Aktif</p>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {(b.equipment_fault || 0) > 0 && (
@@ -320,6 +367,16 @@ export function BranchesPage() {
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
               />
             </div>
+            {isHqAdmin && (
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3 py-2 text-xs font-semibold text-indigo-900 sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={Number(form.is_central_warehouse) === 1}
+                  onChange={(e) => setForm({ ...form, is_central_warehouse: e.target.checked ? 1 : 0 })}
+                />
+                Tandai sebagai Gudang / Workshop Pusat (Stok Buffer Nasional)
+              </label>
+            )}
           </div>
           <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
             <button type="button" onClick={() => setModalOpen(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold">

@@ -166,7 +166,7 @@ router.get('/', requireAuth, (req, res) => {
   if (isHqNational) {
     branchSummary = db.prepare(`
       SELECT
-        b.id, b.code, b.name, b.region, b.manager_name, b.is_active,
+        b.id, b.code, b.name, b.region, b.manager_name, b.is_active, b.is_central_warehouse,
         (SELECT COUNT(*) FROM equipment e WHERE e.branch_id = b.id AND e.status != 'DECOMMISSIONED') AS total_equipment,
         (SELECT COUNT(*) FROM equipment e WHERE e.branch_id = b.id AND e.status = 'NORMAL') AS normal_count,
         (SELECT COUNT(*) FROM equipment e WHERE e.branch_id = b.id AND e.status = 'FAULT') AS fault_count,
@@ -178,12 +178,13 @@ router.get('/', requireAuth, (req, res) => {
           WHERE e.branch_id = b.id AND r.is_active_installed = 1 AND r.expected_life_days > 0 AND r.next_service_due IS NOT NULL
             AND date(r.next_service_due, '-' || COALESCE(r.reminder_before_days, 30) || ' days') <= date('now', 'localtime')) AS durability_alerts,
         (SELECT COUNT(*) FROM spare_parts sp WHERE sp.branch_id = b.id AND sp.stock_qty <= sp.min_stock) AS low_stock_count,
+        (SELECT COALESCE(SUM(sp.stock_qty), 0) FROM spare_parts sp WHERE sp.branch_id = b.id) AS spare_part_units,
         (SELECT COUNT(*) FROM maintenance_logs m JOIN equipment e ON e.id = m.equipment_id WHERE e.branch_id = b.id) AS total_logs,
         (SELECT MAX(m.start_date) FROM maintenance_logs m JOIN equipment e ON e.id = m.equipment_id WHERE e.branch_id = b.id) AS last_activity,
         (SELECT COUNT(*) FROM users u WHERE u.branch_id = b.id AND u.is_active = 1) AS active_users
       FROM branches b
       WHERE b.is_active = 1
-      ORDER BY fault_count DESC, pm_overdue DESC, b.code ASC
+      ORDER BY b.is_central_warehouse ASC, fault_count DESC, pm_overdue DESC, b.code ASC
     `).all(today, today, in7Days).map((row) => {
       const tot = row.total_equipment || 0;
       return {

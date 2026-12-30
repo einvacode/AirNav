@@ -32,6 +32,54 @@ function enrichSparePartAmo(sp) {
   };
 }
 
+// GET /api/parts/hq-stock (Read-only catalog of Central Warehouse HQ buffer stock visible to ALL branches & HQ)
+router.get('/hq-stock', requireAuth, (req, res) => {
+  const { search = '', category = '', only_serviceable = '' } = req.query;
+  const hqBranch = db
+    .prepare("SELECT id, code, name, region, manager_name, address, phone FROM branches WHERE is_central_warehouse = 1 OR code = 'HQ' ORDER BY is_central_warehouse DESC, id ASC LIMIT 1")
+    .get();
+  if (!hqBranch) {
+    return res.json({ hq_branch: null, items: [], summary: { total_items: 0, total_units: 0, serviceable: 0, quarantine: 0, low_stock: 0 } });
+  }
+
+  const conds = ['sp.branch_id = ?'];
+  const params = [hqBranch.id];
+  if (search) {
+    conds.push('(sp.part_code LIKE ? OR sp.part_number LIKE ? OR sp.name LIKE ? OR sp.brand LIKE ? OR sp.compatible_equipment LIKE ? OR sp.storage_location LIKE ?)');
+    const q = `%${search}%`;
+    params.push(q, q, q, q, q, q);
+  }
+  if (category && category !== 'ALL') {
+    conds.push('sp.category = ?');
+    params.push(category);
+  }
+  if (only_serviceable === '1' || only_serviceable === 'true') {
+    conds.push("sp.amo_condition = 'SERVICEABLE' AND sp.stock_qty > 0");
+  }
+
+  const rows = db
+    .prepare(`
+      SELECT sp.*, b.code AS branch_code, b.name AS branch_name
+      FROM spare_parts sp
+      LEFT JOIN branches b ON b.id = sp.branch_id
+      WHERE ${conds.join(' AND ')}
+      ORDER BY (CASE WHEN sp.amo_condition = 'SERVICEABLE' AND sp.stock_qty > 0 THEN 0 WHEN sp.amo_condition = 'QUARANTINE' THEN 1 ELSE 2 END), sp.category ASC, sp.part_code ASC
+    `)
+    .all(...params)
+    .map(enrichSparePartAmo);
+
+  const allHq = db.prepare('SELECT stock_qty, min_stock, amo_condition FROM spare_parts WHERE branch_id = ?').all(hqBranch.id);
+  const summary = {
+    total_items: allHq.length,
+    total_units: allHq.reduce((acc, r) => acc + Number(r.stock_qty || 0), 0),
+    serviceable: allHq.filter((r) => r.amo_condition === 'SERVICEABLE' && Number(r.stock_qty) > 0).length,
+    quarantine: allHq.filter((r) => r.amo_condition === 'QUARANTINE').length,
+    low_stock: allHq.filter((r) => Number(r.stock_qty) <= Number(r.min_stock)).length,
+  };
+
+  res.json({ hq_branch: hqBranch, items: rows, summary });
+});
+
 // GET /api/parts (Tenant-scoped spare part inventory with AMO condition & shelf-life)
 router.get('/', requireAuth, (req, res) => {
   const { search = '', category = '', low_stock = '', amo_condition = '', page, limit } = req.query;
@@ -125,7 +173,8 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
   }
   let targetBranchId = resolveTargetBranchId(req, b.branch_id);
   if (!targetBranchId) {
-    const first = db.prepare('SELECT id FROM branches ORDER BY id ASC LIMIT 1').get();
+    const central = db.prepare("SELECT id FROM branches WHERE is_central_warehouse = 1 OR code = 'HQ' ORDER BY is_central_warehouse DESC, id ASC LIMIT 1").get();
+    const first = central || db.prepare('SELECT id FROM branches ORDER BY id ASC LIMIT 1').get();
     targetBranchId = first ? first.id : null;
   }
   try {

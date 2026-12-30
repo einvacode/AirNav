@@ -105,9 +105,17 @@ export function ImportExcelModal({
 
   const [file, setFile] = useState<File | null>(null);
   const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip');
-  const [targetBranchId, setTargetBranchId] = useState<string>(
-    activeBranchId && activeBranchId !== 'ALL' ? activeBranchId : branches[0] ? String(branches[0].id) : ''
-  );
+  const pickDefaultBranchId = () => {
+    if (activeBranchId && activeBranchId !== 'ALL') return activeBranchId;
+    if (entity === 'spare_parts') {
+      const central = branches.find((b) => Number(b.is_central_warehouse) === 1 || b.code === 'HQ');
+      if (central) return String(central.id);
+    }
+    const operational = branches.find((b) => Number(b.is_central_warehouse) !== 1);
+    return operational ? String(operational.id) : branches[0] ? String(branches[0].id) : '';
+  };
+
+  const [targetBranchId, setTargetBranchId] = useState<string>(pickDefaultBranchId);
   const [previewing, setPreviewing] = useState(false);
   const [committing, setCommitting] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
@@ -122,9 +130,7 @@ export function ImportExcelModal({
       setResult(null);
       setError('');
       setDuplicateMode('skip');
-      setTargetBranchId(
-        activeBranchId && activeBranchId !== 'ALL' ? activeBranchId : branches[0] ? String(branches[0].id) : ''
-      );
+      setTargetBranchId(pickDefaultBranchId());
     }
   }, [open, entity, activeBranchId, branches]);
 
@@ -263,7 +269,7 @@ export function ImportExcelModal({
               >
                 {branches.map((b) => (
                   <option key={b.id} value={String(b.id)}>
-                    [{b.code}] {b.name}
+                    {Number(b.is_central_warehouse) === 1 ? `🏢 [${b.code}] ${b.name} (Gudang Pusat)` : `[${b.code}] ${b.name}`}
                   </option>
                 ))}
               </select>

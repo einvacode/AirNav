@@ -421,6 +421,7 @@ export function initDatabase() {
   ensureAmoPhase2Defaults();
   ensureAmoPhase3Defaults();
   ensureAirNavOpsDefaults();
+  ensureCentralWarehouse();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -482,6 +483,7 @@ function migrateUsersTableForMultiTenant() {
 function runMigrations() {
   migrateUsersTableForMultiTenant();
 
+  addColumnIfMissing('branches', 'is_central_warehouse INTEGER NOT NULL DEFAULT 0');
   addColumnIfMissing('equipment', 'branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL');
   addColumnIfMissing('spare_parts', 'branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL');
 
@@ -1810,6 +1812,75 @@ function ensureAirNavOpsDefaults() {
     const gen2 = findEq('DPS-SUP-GEN-001');
     if (gen2) {
       insHm.run(gen2.branch_id, gen2.id, fmt(-5) + 'T08:15', 910, 6, 76, 0, 'Putu Mahendra, A.Md.T.', 'Warming-up mingguan lancar, tekanan oli 4.8 Bar.');
+    }
+  }
+}
+
+/**
+ * Ensures the official AirNav HQ Central Warehouse ("HQ") exists with national buffer spare parts.
+ */
+function ensureCentralWarehouse() {
+  let hq = db.prepare("SELECT id, code FROM branches WHERE is_central_warehouse = 1 OR code = 'HQ' LIMIT 1").get();
+  if (!hq) {
+    const info = db
+      .prepare(`
+        INSERT INTO branches (code, name, region, address, phone, email, manager_name, is_active, is_central_warehouse)
+        VALUES ('HQ', 'Gudang & Workshop Pusat AirNav', 'Kantor Pusat (Tangerang / YIA)', 'Gedung Kantor Pusat Perum LPPNPI (AirNav Indonesia), Jl. Ir. H. Juanda No. 1, Tangerang', '021-55915000', 'logistik.pusat@airnavindonesia.co.id', 'VP Logistik & Pemeliharaan Pusat', 1, 1)
+      `)
+      .run();
+    hq = { id: Number(info.lastInsertRowid), code: 'HQ' };
+  } else {
+    db.prepare('UPDATE branches SET is_central_warehouse = 1 WHERE id = ?').run(hq.id);
+  }
+
+  const hqPartCount = db.prepare('SELECT COUNT(*) c FROM spare_parts WHERE branch_id = ?').get(hq.id).c;
+  if (hqPartCount === 0) {
+    const fmt = (offsetDays) => new Date(Date.now() + offsetDays * 86400000).toISOString().slice(0, 10);
+    const insPart = db.prepare(`
+      INSERT OR IGNORE INTO spare_parts (
+        branch_id, part_code, part_number, name, category, brand, compatible_equipment,
+        storage_location, stock_qty, min_stock, unit, unit_price,
+        expected_life_days, reminder_before_days, durability_notes, notes,
+        amo_condition, batch_lot_no, coc_number, shelf_life_until, incoming_inspected_by, incoming_inspected_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+    `);
+    const insMov = db.prepare(`
+      INSERT INTO stock_movements (spare_part_id, movement_type, quantity, reference_type, notes, created_by)
+      VALUES (?, 'IN', ?, 'INITIAL', 'Stok buffer nasional Gudang Pusat AirNav', 1)
+    `);
+
+    const seedHqParts = [
+      [
+        'HQ-PA-VHF4200', 'RS-4200-PA50W', 'Power Amplifier Module 50W VHF R&S 4200 (Buffer Nasional)', 'COM',
+        'Rohde & Schwarz', 'VHF Air-Ground R&S Series 4200 (Seluruh Cabang)', 'Gudang Pusat Rak A-01',
+        4, 2, 'Modul', 48500000, 1825, 60, 'Modul PA siap kirim darurat bila cabang mengalami NOTAM VHF.',
+        'Stok Buffer Strategis Kantor Pusat', 'SERVICEABLE', 'HQ-LOT-2026-01', 'EASA-F1-RS-2026-411', '',
+      ],
+      [
+        'HQ-PSU-DVOR432', 'THL-DVOR-PSU28V', 'DC Power Supply Unit 28V DVOR/DME Thales 432', 'NAV',
+        'Thales ATM', 'DVOR 432 / DME 435 Nasional', 'Gudang Pusat Rak B-03',
+        3, 1, 'Modul', 36000000, 1460, 60, 'Unit PSU siap distribusi/pinjam-pakai antar cabang.',
+        'Stok Buffer Navigasi Pusat', 'SERVICEABLE', 'HQ-LOT-2026-02', 'COC-THL-2026-209', '',
+      ],
+      [
+        'HQ-BATT-100AH', 'PAN-LC-P12100ST-HQ', 'Baterai VRLA 12V 100Ah Buffer Nasional UPS/Shelter', 'SUP',
+        'Panasonic', 'UPS 10-40 kVA & Rectifier Shelter CNS', 'Gudang Pusat Zona Power C-01',
+        16, 6, 'Unit', 3450000, 1095, 60, 'Pantau shelf-life gudang; lakukan recharge berkala tiap 6 bulan.',
+        'Stok Buffer Power Kantor Pusat', 'SERVICEABLE', 'HQ-LOT-2026-03', 'COC-PAN-2026-772', fmt(320),
+      ],
+      [
+        'HQ-FAN-MSSR', 'EBM-W2E250-HQ', 'High-Flow Blower Fan Cabinet Radar MSSR/PSR', 'SUR',
+        'ebm-papst', 'Indra MSSR / Thales RSM970S', 'Gudang Pusat Rak D-02',
+        5, 2, 'Unit', 4200000, 730, 45, 'Stok cadangan cepat untuk shelter radar regional.',
+        'Menunggu verifikasi fisik & CoC oleh QA Pusat', 'QUARANTINE', 'HQ-LOT-2026-04', 'COC-EBM-2026-091', '',
+      ],
+    ];
+
+    for (const p of seedHqParts) {
+      const info = insPart.run(hq.id, ...p, p[16] === 'SERVICEABLE' ? 'Ir. Hendra Wijaya, M.T.' : '');
+      if (info.changes > 0) {
+        insMov.run(Number(info.lastInsertRowid), p[7]);
+      }
     }
   }
 }

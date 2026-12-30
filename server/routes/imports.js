@@ -486,13 +486,17 @@ function prepareImportPlan(entity, parsedRows, req, options) {
   const duplicateMode = options.duplicateMode === 'update' ? 'update' : 'skip';
   const defaultBranchId = resolveTargetBranchId(req, options.branchId) || (isHqRole(req.user.role) ? null : Number(req.user.branch_id));
 
-  const branches = db.prepare('SELECT id, code, name FROM branches').all();
+  const branches = db.prepare('SELECT id, code, name, is_central_warehouse FROM branches').all();
   const branchByCode = new Map(branches.map((b) => [String(b.code).toUpperCase(), b]));
   const branchById = new Map(branches.map((b) => [Number(b.id), b]));
+  const centralWh = branches.find((b) => Number(b.is_central_warehouse) === 1 || String(b.code).toUpperCase() === 'HQ') || null;
+  const firstOperational = branches.find((b) => Number(b.is_central_warehouse) !== 1) || branches[0] || null;
 
   const fallbackBranch =
     (defaultBranchId && branchById.get(Number(defaultBranchId))) ||
-    (isHqRole(req.user.role) ? branches[0] : branchById.get(Number(req.user.branch_id))) ||
+    (isHqRole(req.user.role)
+      ? (entity === 'spare_parts' ? (centralWh || branches[0]) : firstOperational)
+      : branchById.get(Number(req.user.branch_id))) ||
     null;
 
   function resolveRowBranch(rawCode) {

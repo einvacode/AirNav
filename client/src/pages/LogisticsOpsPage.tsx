@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-import type { HourMeterEquipment, HourMeterLog, PartTransfer, RmaRepair, SparePart } from '../types';
+import type { Branch, HourMeterEquipment, HourMeterLog, PartTransfer, RmaRepair, SparePart } from '../types';
 import { formatCurrency, formatDate, formatDateTime } from '../lib/constants';
 import { Modal } from '../components/Modal';
 import { EquipmentPicker } from '../components/EquipmentPicker';
@@ -62,7 +62,9 @@ export function LogisticsOpsPage() {
   });
 
   const [trfModal, setTrfModal] = useState(false);
+  const [dirBranches, setDirBranches] = useState<Branch[]>([]);
   const [spareParts, setSpareParts] = useState<SparePart[]>([]);
+  const [hqSpareParts, setHqSpareParts] = useState<SparePart[]>([]);
   const [trfForm, setTrfForm] = useState({
     from_branch_id: '',
     to_branch_id: '',
@@ -117,8 +119,24 @@ export function LogisticsOpsPage() {
   }, []);
 
   useEffect(() => {
+    api.get<Branch[]>('/branches/directory').then(setDirBranches).catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (trfModal) {
       api.get<SparePart[]>('/parts').then(setSpareParts).catch(() => {});
+      api
+        .get<{ items: SparePart[] }>('/parts/hq-stock')
+        .then((r) => setHqSpareParts(r.items || []))
+        .catch(() => {});
+      if (!isHq && user?.branch_id && !trfForm.to_branch_id) {
+        const central = dirBranches.find((b) => Number(b.is_central_warehouse) === 1 || b.code === 'HQ');
+        setTrfForm((f) => ({
+          ...f,
+          from_branch_id: f.from_branch_id || (central ? String(central.id) : ''),
+          to_branch_id: String(user.branch_id),
+        }));
+      }
     }
   }, [trfModal]);
 
@@ -604,38 +622,59 @@ export function LogisticsOpsPage() {
         <form onSubmit={handleSaveTransfer} className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-semibold">Cabang Pengirim (Asal Stok) *</label>
+              <label className="mb-1 block text-xs font-semibold">Lokasi Pengirim (Gudang Pusat / Cabang Asal) *</label>
               <select required value={trfForm.from_branch_id} onChange={(e) => setTrfForm({ ...trfForm, from_branch_id: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
-                <option value="">— Pilih Cabang Asal —</option>
-                {branches.map((b) => <option key={b.id} value={b.id}>[{b.code}] {b.name}</option>)}
+                <option value="">— Pilih Gudang Pusat / Cabang Asal —</option>
+                {(dirBranches.length > 0 ? dirBranches : branches).map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {Number(b.is_central_warehouse) === 1 ? `🏢 [${b.code}] ${b.name} (Gudang Pusat)` : `[${b.code}] ${b.name}`}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold">Cabang Penerima (Tujuan) *</label>
               <select required value={trfForm.to_branch_id} onChange={(e) => setTrfForm({ ...trfForm, to_branch_id: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
                 <option value="">— Pilih Cabang Tujuan —</option>
-                {branches.map((b) => <option key={b.id} value={b.id}>[{b.code}] {b.name}</option>)}
+                {(dirBranches.length > 0 ? dirBranches : branches).map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {Number(b.is_central_warehouse) === 1 ? `🏢 [${b.code}] ${b.name} (Gudang Pusat)` : `[${b.code}] ${b.name}`}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-semibold">Pilih dari Master Gudang (Opsional)</label>
-              <select
-                value={trfForm.spare_part_id}
-                onChange={(e) => {
-                  const sp = spareParts.find((s) => String(s.id) === e.target.value);
-                  setTrfForm({
-                    ...trfForm,
-                    spare_part_id: e.target.value,
-                    part_name: sp ? sp.name : trfForm.part_name,
-                    part_number: sp ? sp.part_number : trfForm.part_number,
-                    unit: sp ? sp.unit : trfForm.unit,
-                  });
-                }}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-              >
-                <option value="">— Manual / Tidak terikat stok —</option>
-                {spareParts.map((s) => <option key={s.id} value={s.id}>[{s.branch_code || 'HQ'}] {s.part_code} — {s.name} (Stok: {s.stock_qty})</option>)}
-              </select>
+              <label className="mb-1 block text-xs font-semibold">Pilih dari Stok Gudang Pusat / Cabang (Opsional)</label>
+              {(() => {
+                const combinedParts = [
+                  ...hqSpareParts,
+                  ...spareParts.filter((s) => !hqSpareParts.some((h) => h.id === s.id)),
+                ];
+                return (
+                  <select
+                    value={trfForm.spare_part_id}
+                    onChange={(e) => {
+                      const sp = combinedParts.find((s) => String(s.id) === e.target.value);
+                      setTrfForm({
+                        ...trfForm,
+                        spare_part_id: e.target.value,
+                        from_branch_id: sp?.branch_id ? String(sp.branch_id) : trfForm.from_branch_id,
+                        part_name: sp ? sp.name : trfForm.part_name,
+                        part_number: sp ? sp.part_number : trfForm.part_number,
+                        unit: sp ? sp.unit : trfForm.unit,
+                      });
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="">— Manual / Tidak terikat stok —</option>
+                    {combinedParts.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        [{s.branch_code || 'HQ'}] {s.part_code} — {s.name} (Stok: {s.stock_qty} {s.unit})
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
             </div>
             <div>
               <label className="mb-1 block text-xs font-semibold">Nama Suku Cadang *</label>

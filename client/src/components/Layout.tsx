@@ -500,7 +500,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   <option value="ALL">🌐 Semua Cabang / Nasional ({branches.length} Lokasi)</option>
                   {branches.map((b) => (
                     <option key={b.id} value={String(b.id)}>
-                      [{b.code}] {b.name}
+                      {Number(b.is_central_warehouse) === 1 ? `🏢 [${b.code}] ${b.name} (Gudang Pusat)` : `[${b.code}] ${b.name}`}
                     </option>
                   ))}
                 </select>

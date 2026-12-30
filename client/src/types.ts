@@ -62,12 +62,15 @@ export interface Branch {
   email: string;
   manager_name: string;
   is_active: number;
+  is_central_warehouse?: number;
   created_at?: string;
   equipment_total?: number;
   equipment_normal?: number;
   equipment_fault?: number;
   equipment_attention?: number;
   availability_pct?: number;
+  spare_part_types?: number;
+  spare_part_units?: number;
   user_count?: number;
   pm_overdue?: number;
   low_stock_count?: number;
