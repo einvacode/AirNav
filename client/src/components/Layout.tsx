@@ -22,10 +22,15 @@ import {
   ShieldCheck,
   Gauge,
   Activity,
+  ClipboardCheck,
+  Truck,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ROLE_LABELS } from '../lib/constants';
 import { api } from '../lib/api';
+import { flushOfflineQueue, getOfflineQueue, subscribeOfflineQueue } from '../lib/offlineQueue';
 import type { Equipment } from '../types';
 
 export function Layout({ children }: { children: React.ReactNode }) {
@@ -35,6 +40,35 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [quickCode, setQuickCode] = useState('');
   const [quickErr, setQuickErr] = useState('');
   const [installPrompt, setInstallPrompt] = useState<any>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [offlineCount, setOfflineCount] = useState<number>(() => getOfflineQueue().length);
+  const [syncingOffline, setSyncingOffline] = useState(false);
+
+  const handleSyncOffline = async () => {
+    setSyncingOffline(true);
+    try {
+      await flushOfflineQueue();
+      setOfflineCount(getOfflineQueue().length);
+    } finally {
+      setSyncingOffline(false);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = subscribeOfflineQueue(setOfflineCount);
+    const onOnline = () => {
+      setIsOnline(true);
+      if (getOfflineQueue().length > 0) handleSyncOffline();
+    };
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      unsub();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -64,8 +98,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const navItems = [
     { to: '/', label: isHq && activeBranchId === 'ALL' ? 'Command Center Pusat' : 'Dashboard', icon: LayoutDashboard, end: true },
     { to: '/equipment', label: 'Daftar Peralatan', icon: Radio },
+    { to: '/operations', label: 'Shift & Tiket ATC', icon: ClipboardCheck },
     { to: '/maintenance', label: 'Riwayat Pemeliharaan', icon: Wrench },
     { to: '/parts', label: 'Ganti Part & Stok', icon: Package },
+    { to: '/logistics', label: 'RMA, Mutasi & Hour Meter', icon: Truck },
     { to: '/schedules', label: 'Jadwal PM Berkala', icon: CalendarClock },
     { to: '/tools', label: 'Alat Ukur & Kalibrasi', icon: Gauge },
     { to: '/qa-amo', label: 'QA & Keandalan ICAO', icon: Activity },
@@ -230,7 +266,35 @@ export function Layout({ children }: { children: React.ReactNode }) {
             )}
           </div>
 
-          {/* Quick QR / Asset Code Lookup */}
+          {/* Offline Field Sync Indicator + Quick QR / Asset Code Lookup */}
+          <div className="flex flex-wrap items-center gap-2">
+            {(!isOnline || offlineCount > 0) && (
+              <div
+                className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
+                  !isOnline
+                    ? 'bg-rose-100 text-rose-800 ring-1 ring-rose-300'
+                    : 'bg-amber-100 text-amber-900 ring-1 ring-amber-300'
+                }`}
+              >
+                <WifiOff className="h-3.5 w-3.5" />
+                <span>
+                  {!isOnline
+                    ? `Mode Offline${offlineCount > 0 ? ` (${offlineCount} antrean)` : ''}`
+                    : `${offlineCount} Data Offline Siap Sync`}
+                </span>
+                {isOnline && offlineCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={syncingOffline}
+                    onClick={handleSyncOffline}
+                    className="ml-1 inline-flex items-center gap-1 rounded-lg bg-[#0B2545] px-2 py-0.5 text-[10px] font-bold text-white"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${syncingOffline ? 'animate-spin' : ''}`} />
+                    Sync
+                  </button>
+                )}
+              </div>
+            )}
           <form onSubmit={handleQuickLookup} className="relative flex items-center gap-2">
             <div className="relative">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
@@ -254,6 +318,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </div>
             )}
           </form>
+          </div>
         </header>
 
         {/* Keyed by activeBranchId so HQ switching branch instantaneously reloads scoped views */}

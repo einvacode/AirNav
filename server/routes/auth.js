@@ -6,6 +6,7 @@ import { db, UPLOADS_DIR } from '../db.js';
 import { hashPassword, verifyPassword, signToken, requireAuth, requireRole } from '../auth.js';
 import { ALL_ROLES, BRANCH_ROLES, isHqRole } from '../tenant.js';
 import { logAudit } from '../audit.js';
+import { getPublicNotifySettings, sendOperationalAlert } from '../notify.js';
 
 const router = express.Router();
 
@@ -498,6 +499,49 @@ router.delete('/company-doc', requireAuth, requireRole('hq_admin'), (req, res) =
     fs.unlink(path.join(UPLOADS_DIR, path.basename(prev.value)), () => {});
   }
   res.json({ message: 'Dokumen profil perusahaan dihapus.', settings: getPublicSettings() });
+});
+
+// ==================== OPERATIONAL ALERT NOTIFICATIONS (TELEGRAM / WHATSAPP WEBHOOK) ====================
+
+// GET /api/auth/notifications (HQ Admin only)
+router.get('/notifications', requireAuth, requireRole('hq_admin'), (req, res) => {
+  res.json(getPublicNotifySettings());
+});
+
+// PUT /api/auth/notifications (HQ Admin only)
+router.put('/notifications', requireAuth, requireRole('hq_admin'), (req, res) => {
+  const b = req.body || {};
+  const stmt = db.prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)');
+  if (b.notify_enabled !== undefined) stmt.run('notify_enabled', b.notify_enabled ? '1' : '0');
+  if (b.telegram_bot_token && String(b.telegram_bot_token).trim()) {
+    stmt.run('telegram_bot_token', String(b.telegram_bot_token).trim());
+  }
+  if (b.telegram_chat_id !== undefined) stmt.run('telegram_chat_id', String(b.telegram_chat_id).trim());
+  if (b.webhook_url !== undefined) stmt.run('webhook_url', String(b.webhook_url).trim());
+  if (b.notify_on_fault !== undefined) stmt.run('notify_on_fault', b.notify_on_fault ? '1' : '0');
+  if (b.notify_on_ticket !== undefined) stmt.run('notify_on_ticket', b.notify_on_ticket ? '1' : '0');
+  if (b.notify_on_rts !== undefined) stmt.run('notify_on_rts', b.notify_on_rts ? '1' : '0');
+  if (b.notify_on_notam !== undefined) stmt.run('notify_on_notam', b.notify_on_notam ? '1' : '0');
+  res.json({ message: 'Pengaturan notifikasi Telegram/Webhook disimpan.', settings: getPublicNotifySettings() });
+});
+
+// POST /api/auth/notifications/test (HQ Admin only)
+router.post('/notifications/test', requireAuth, requireRole('hq_admin'), async (req, res) => {
+  const report = await sendOperationalAlert({
+    event: 'TEST',
+    severity: 'INFO',
+    branchCode: 'HQ',
+    title: 'Tes Koneksi Notifikasi SIPAL AirNav',
+    detail: `Dikirim oleh ${req.user.full_name} — kanal alert operasional siap digunakan.`,
+    force: true,
+  });
+  if (!report.sent) {
+    return res.status(400).json({
+      error: 'Gagal mengirim notifikasi tes. Pastikan Bot Token + Chat ID Telegram atau Webhook URL valid.',
+      results: report.results,
+    });
+  }
+  res.json({ message: 'Notifikasi tes berhasil dikirim!', results: report.results });
 });
 
 export default router;

@@ -7,6 +7,8 @@ import { LoginPage } from './pages/LoginPage';
 const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 const EquipmentListPage = lazy(() => import('./pages/EquipmentListPage').then((m) => ({ default: m.EquipmentListPage })));
 const EquipmentDetailPage = lazy(() => import('./pages/EquipmentDetailPage').then((m) => ({ default: m.EquipmentDetailPage })));
+const OperationsPage = lazy(() => import('./pages/OperationsPage').then((m) => ({ default: m.OperationsPage })));
+const LogisticsOpsPage = lazy(() => import('./pages/LogisticsOpsPage').then((m) => ({ default: m.LogisticsOpsPage })));
 const MaintenancePage = lazy(() => import('./pages/MaintenancePage').then((m) => ({ default: m.MaintenancePage })));
 const PartsPage = lazy(() => import('./pages/PartsPage').then((m) => ({ default: m.PartsPage })));
 const SchedulesPage = lazy(() => import('./pages/SchedulesPage').then((m) => ({ default: m.SchedulesPage })));
@@ -49,6 +51,8 @@ function AppRoutes() {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/equipment" element={<EquipmentListPage />} />
           <Route path="/equipment/:id" element={<EquipmentDetailPage />} />
+          <Route path="/operations" element={<OperationsPage />} />
+          <Route path="/logistics" element={<LogisticsOpsPage />} />
           <Route path="/maintenance" element={<MaintenancePage />} />
           <Route path="/parts" element={<PartsPage />} />
           <Route path="/schedules" element={<SchedulesPage />} />

@@ -5,6 +5,7 @@ import { calcNextServiceDue } from '../durability.js';
 import { hasBranchAccess, resolveBranchScope } from '../tenant.js';
 import { logAudit } from '../audit.js';
 import { enrichToolCalibration } from './tools.js';
+import { dispatchAlertAsync } from '../notify.js';
 
 const router = express.Router();
 
@@ -444,6 +445,16 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       after: { work_order_no: workOrderNo, equipment_code: eq.code, type: b.type, amo_status: requestedAmoStatus, technician_license_no: techLicenseNo },
     });
 
+    if (conditionAfter === 'FAULT' || String(b.notam_number || '').trim()) {
+      dispatchAlertAsync({
+        event: String(b.notam_number || '').trim() ? 'NOTAM' : 'FAULT',
+        severity: 'CRITICAL',
+        branchCode: created.branch_code || 'HQ',
+        title: `${conditionAfter === 'FAULT' ? 'GANGGUAN ALAT (FAULT)' : 'NOTAM DITERBITKAN'}: ${eq.code} — ${eq.name}`,
+        detail: `WO: ${workOrderNo}${b.notam_number ? ` | NOTAM: ${b.notam_number}` : ''}\nPekerjaan: ${b.title}\nTeknisi: ${technicianName}`,
+      });
+    }
+
     res.status(201).json({
       ...created,
       tools_used: toolsUsed,
@@ -609,6 +620,14 @@ router.post('/:id/release', requireAuth, (req, res) => {
     summary: `Menerbitkan Return to Service (${rtsCertNo}) untuk ${existing.work_order_no} pada ${existing.equipment_code} oleh ${req.user.full_name}${inspectorLic ? ` (${inspectorLic})` : ''}. Log dikunci permanen.`,
     before: { amo_status: existing.amo_status, is_locked: existing.is_locked },
     after: { amo_status: 'RELEASED', rts_cert_no: rtsCertNo, inspector_name: req.user.full_name, inspector_license_no: inspectorLic, is_locked: 1 },
+  });
+
+  dispatchAlertAsync({
+    event: 'RTS',
+    severity: 'INFO',
+    branchCode: brCode,
+    title: `Return to Service (${rtsCertNo}): ${existing.equipment_code}`,
+    detail: `WO: ${existing.work_order_no} | Disertifikasi oleh ${req.user.full_name}${inspectorLic ? ` (${inspectorLic})` : ''}`,
   });
 
   res.json({ message: `Sertifikat Return to Service (${rtsCertNo}) berhasil diterbitkan & log dikunci permanen.`, log: released });

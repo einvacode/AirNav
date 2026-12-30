@@ -267,6 +267,124 @@ export function initDatabase() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS shift_handovers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      shift_date TEXT NOT NULL,
+      shift_name TEXT NOT NULL CHECK(shift_name IN ('PAGI', 'SIANG', 'MALAM')),
+      outgoing_tech TEXT NOT NULL,
+      incoming_tech TEXT DEFAULT '',
+      equipment_checks_json TEXT DEFAULT '[]',
+      facility_checks_json TEXT DEFAULT '{}',
+      outstanding_issues TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'HANDED_OVER' CHECK(status IN ('DRAFT', 'HANDED_OVER', 'CONFIRMED')),
+      confirmed_by TEXT DEFAULT '',
+      confirmed_at TEXT,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS trouble_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER REFERENCES equipment(id) ON DELETE SET NULL,
+      ticket_no TEXT UNIQUE NOT NULL,
+      reported_by TEXT NOT NULL,
+      reporter_unit TEXT DEFAULT 'ATC Tower / APP',
+      priority TEXT NOT NULL DEFAULT 'HIGH' CHECK(priority IN ('CRITICAL', 'HIGH', 'NORMAL')),
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      reported_at TEXT NOT NULL,
+      responded_at TEXT,
+      resolved_at TEXT,
+      response_minutes INTEGER,
+      resolution_minutes INTEGER,
+      switchover_done INTEGER NOT NULL DEFAULT 0,
+      linked_maintenance_id INTEGER REFERENCES maintenance_logs(id) ON DELETE SET NULL,
+      assigned_to TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN', 'RESPONDED', 'IN_REPAIR', 'RESOLVED', 'CLOSED')),
+      resolution_notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS rma_repairs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER REFERENCES equipment(id) ON DELETE SET NULL,
+      rma_no TEXT UNIQUE NOT NULL,
+      part_name TEXT NOT NULL,
+      part_number TEXT DEFAULT '',
+      serial_number TEXT DEFAULT '',
+      destination_type TEXT NOT NULL DEFAULT 'WORKSHOP_YIA' CHECK(destination_type IN ('WORKSHOP_YIA', 'VENDOR_OEM', 'LAB_KALIBRASI')),
+      destination_name TEXT NOT NULL,
+      shipment_no TEXT DEFAULT '',
+      sent_date TEXT NOT NULL,
+      estimated_return_date TEXT,
+      returned_date TEXT,
+      repair_cost REAL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'SENT' CHECK(status IN ('SENT', 'RECEIVED_AT_VENDOR', 'IN_REPAIR', 'RETURNED', 'COMPLETED_SERVICEABLE', 'BER_SCRAP')),
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS part_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      transfer_no TEXT UNIQUE NOT NULL,
+      from_branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      to_branch_id INTEGER NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+      spare_part_id INTEGER REFERENCES spare_parts(id) ON DELETE SET NULL,
+      part_name TEXT NOT NULL,
+      part_number TEXT DEFAULT '',
+      quantity INTEGER NOT NULL DEFAULT 1,
+      unit TEXT DEFAULT 'Unit',
+      transfer_type TEXT NOT NULL DEFAULT 'PINJAM_PAKAI' CHECK(transfer_type IN ('PINJAM_PAKAI', 'MUTASI_PERMANEN')),
+      urgency TEXT NOT NULL DEFAULT 'NORMAL' CHECK(urgency IN ('EMERGENCY', 'NORMAL')),
+      shipment_no TEXT DEFAULT '',
+      requested_by TEXT NOT NULL,
+      approved_by TEXT DEFAULT '',
+      received_by TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'REQUESTED' CHECK(status IN ('REQUESTED', 'APPROVED_SHIPPED', 'RECEIVED', 'RETURNED', 'REJECTED')),
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS hour_meter_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      recorded_at TEXT NOT NULL,
+      running_hours REAL NOT NULL,
+      hours_delta REAL DEFAULT 0,
+      fuel_level_pct INTEGER,
+      fuel_added_liters REAL DEFAULT 0,
+      recorded_by TEXT NOT NULL,
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS config_changes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      change_date TEXT NOT NULL,
+      change_type TEXT NOT NULL DEFAULT 'FIRMWARE' CHECK(change_type IN ('FIRMWARE', 'SOFTWARE', 'PARAMETER', 'HARDWARE_MOD')),
+      version_before TEXT DEFAULT '',
+      version_after TEXT NOT NULL,
+      change_reason TEXT NOT NULL,
+      rollback_plan TEXT DEFAULT '',
+      performed_by TEXT NOT NULL,
+      approved_by TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -302,6 +420,7 @@ export function initDatabase() {
   ensureAmoPhase1Defaults();
   ensureAmoPhase2Defaults();
   ensureAmoPhase3Defaults();
+  ensureAirNavOpsDefaults();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -403,6 +522,16 @@ function runMigrations() {
   // AMO Phase 3 — NOTAM reference on maintenance outages
   addColumnIfMissing('maintenance_logs', "notam_number TEXT DEFAULT ''");
 
+  // AirNav Operations Suite — Redundancy (Main/Standby Channel A/B), Firmware & Hour Meter on equipment
+  addColumnIfMissing('equipment', "redundancy_mode TEXT NOT NULL DEFAULT 'DUAL_ACTIVE_STANDBY'");
+  addColumnIfMissing('equipment', "channel_a_status TEXT NOT NULL DEFAULT 'NORMAL'");
+  addColumnIfMissing('equipment', "channel_b_status TEXT NOT NULL DEFAULT 'STANDBY'");
+  addColumnIfMissing('equipment', "active_channel TEXT NOT NULL DEFAULT 'A'");
+  addColumnIfMissing('equipment', "firmware_version TEXT DEFAULT ''");
+  addColumnIfMissing('equipment', 'current_running_hours REAL DEFAULT 0');
+  addColumnIfMissing('equipment', 'service_interval_hours REAL DEFAULT 0');
+  addColumnIfMissing('equipment', 'next_service_hours REAL DEFAULT 0');
+
   // AMO Phase 2 — Spare Part Tagging (Serviceable/Quarantine/Unserviceable), Batch/CoC & Shelf-Life
   addColumnIfMissing('spare_parts', "amo_condition TEXT NOT NULL DEFAULT 'SERVICEABLE'");
   addColumnIfMissing('spare_parts', "batch_lot_no TEXT DEFAULT ''");
@@ -430,6 +559,12 @@ function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_fc_branch_due ON flight_calibrations(branch_id, next_due_date);
     CREATE INDEX IF NOT EXISTS idx_fc_eq ON flight_calibrations(equipment_id, cal_date DESC);
     CREATE INDEX IF NOT EXISTS idx_ncr_branch_status ON ncr_capa(branch_id, status, severity);
+    CREATE INDEX IF NOT EXISTS idx_shift_branch_date ON shift_handovers(branch_id, shift_date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_branch_status ON trouble_tickets(branch_id, status, priority);
+    CREATE INDEX IF NOT EXISTS idx_rma_branch_status ON rma_repairs(branch_id, status);
+    CREATE INDEX IF NOT EXISTS idx_transfer_branches ON part_transfers(from_branch_id, to_branch_id, status);
+    CREATE INDEX IF NOT EXISTS idx_hm_eq_date ON hour_meter_logs(equipment_id, recorded_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_cfg_eq_date ON config_changes(equipment_id, change_date DESC);
     CREATE INDEX IF NOT EXISTS idx_users_branch ON users(branch_id);
     CREATE INDEX IF NOT EXISTS idx_users_atsep_valid ON users(atsep_valid_until);
     CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
@@ -1551,5 +1686,130 @@ function ensureAmoPhase3Defaults() {
       fmt(-3) + ' 14:20:00',
       'Telah diverifikasi implementasinya di SIPAL AirNav Tahap 2 & sertifikat RTS PDF. Temuan dinyatakan CLOSED.'
     );
+  }
+}
+
+function ensureAirNavOpsDefaults() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+  const getBr = (code) => db.prepare('SELECT id FROM branches WHERE code = ?').get(code)?.id || 1;
+  const findEq = (code) => db.prepare('SELECT id, branch_id, code, name FROM equipment WHERE code = ?').get(code);
+
+  // 1. Initialize Redundancy (Channel A/B), Firmware & Genset Hour Meter defaults (idempotent)
+  const hasFw = db.prepare("SELECT COUNT(*) c FROM equipment WHERE firmware_version != ''").get().c;
+  if (hasFw === 0) {
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_STANDBY', channel_a_status = 'NORMAL', channel_b_status = 'STANDBY', active_channel = 'A', firmware_version = 'R&S-4200 v4.12' WHERE code = 'COM-VHF-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_ACTIVE', channel_a_status = 'NORMAL', channel_b_status = 'NORMAL', active_channel = 'BOTH', firmware_version = 'VCS-3020X R7.4' WHERE code = 'COM-VCCS-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_STANDBY', channel_a_status = 'NORMAL', channel_b_status = 'DEGRADED', active_channel = 'A', firmware_version = 'Selex-1150A v3.8' WHERE code = 'NAV-DVOR-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_STANDBY', channel_a_status = 'NORMAL', channel_b_status = 'STANDBY', active_channel = 'A', firmware_version = 'Thales-420 v5.2' WHERE code = 'NAV-ILS-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_STANDBY', channel_a_status = 'NORMAL', channel_b_status = 'FAULT', active_channel = 'A', firmware_version = 'Indra-MSSR v6.1' WHERE code = 'SUR-MSSR-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_ACTIVE', channel_a_status = 'NORMAL', channel_b_status = 'NORMAL', active_channel = 'BOTH', firmware_version = 'TopSky-ATC v9.3.2' WHERE code = 'UPG-ATM-SYS-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'DUAL_ACTIVE_STANDBY', channel_a_status = 'FAULT', channel_b_status = 'FAULT', active_channel = 'A', firmware_version = 'Thales-432/435 v4.9' WHERE code = 'DPS-NAV-DVOR-001'").run();
+    // Genset hour meters (250-hour PM cycle!)
+    db.prepare("UPDATE equipment SET redundancy_mode = 'SINGLE', channel_a_status = 'STANDBY', channel_b_status = 'NONE', active_channel = 'A', current_running_hours = 1482, service_interval_hours = 250, next_service_hours = 1500 WHERE code = 'SUP-GEN-001'").run();
+    db.prepare("UPDATE equipment SET redundancy_mode = 'SINGLE', channel_a_status = 'STANDBY', channel_b_status = 'NONE', active_channel = 'A', current_running_hours = 910, service_interval_hours = 250, next_service_hours = 1000 WHERE code = 'DPS-SUP-GEN-001'").run();
+  }
+
+  // 2. Seed sample Config / Firmware Change logs
+  const cfgCount = db.prepare('SELECT COUNT(*) c FROM config_changes').get().c;
+  if (cfgCount === 0) {
+    const insCfg = db.prepare(`
+      INSERT INTO config_changes (branch_id, equipment_id, change_date, change_type, version_before, version_after, change_reason, rollback_plan, performed_by, approved_by, notes, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    const vccs = findEq('COM-VCCS-001');
+    if (vccs) insCfg.run(vccs.branch_id, vccs.id, fmt(-35), 'SOFTWARE', 'VCS-3020X R7.2', 'VCS-3020X R7.4', 'Patch keamanan VoIP ED-137 & optimasi failover Switch A/B.', 'Backup image R7.2 tersimpan di Switch B & NAS lokal.', 'Andi Pratama, A.Md.T.', 'Ir. Hendra Wijaya, M.T.', 'Uji operasional 48 jam stabil.');
+    const atm = findEq('UPG-ATM-SYS-001');
+    if (atm) insCfg.run(atm.branch_id, atm.id, fmt(-18), 'PARAMETER', 'Adaptasi AIRAC 2610', 'Adaptasi AIRAC 2611', 'Pembaruan data waypoint & sektor FIR Ujung Pandang sesuai siklus AIRAC.', 'Snapshot adaptasi AIRAC 2610 siap di server standby.', 'Arifuddin, A.Md.T.', 'Rahmat Hidayat, S.T., M.M.', 'Aktif sesuai tanggal efektif AIRAC.');
+  }
+
+  // 3. Seed sample Shift Handovers (Daily Patrol Check + Serah Terima Shift)
+  const shiftCount = db.prepare('SELECT COUNT(*) c FROM shift_handovers').get().c;
+  if (shiftCount === 0) {
+    const bCgk = getBr('WIII');
+    const bDps = getBr('WADD');
+    const insShift = db.prepare(`
+      INSERT INTO shift_handovers (branch_id, shift_date, shift_name, outgoing_tech, incoming_tech, equipment_checks_json, facility_checks_json, outstanding_issues, notes, status, confirmed_by, confirmed_at, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    insShift.run(
+      bCgk, fmt(-1), 'MALAM', 'Andi Pratama, A.Md.T.', 'Budi Santoso, S.T.',
+      JSON.stringify([
+        { code: 'COM-VHF-001', name: 'VHF TWR 118.1 MHz', ch_a: 'MAIN OK', ch_b: 'STBY OK', status: 'NORMAL', note: 'TX 50W, VSWR 1.15' },
+        { code: 'NAV-DVOR-001', name: 'DVOR/DME Main', ch_a: 'MAIN OK', ch_b: 'DEGRADED', status: 'DEGRADED', note: 'TX-2 observasi pasca MSG Board' },
+        { code: 'SUR-MSSR-001', name: 'Radar MSSR', ch_a: 'MAINT', ch_b: 'FAULT', status: 'MAINTENANCE', note: 'Overhaul rotary joint (NOTAM A2741/26)' },
+        { code: 'SUP-UPS-001', name: 'UPS 40 kVA CNS', ch_a: 'ONLINE 48%', ch_b: 'OK', status: 'NORMAL', note: '542V DC, backup 52 mnt' },
+      ]),
+      JSON.stringify({ shelter_temp: '21.5°C', ups_load: '48%', pln_status: 'NORMAL', genset_ready: 'AUTO READY (Solar 82%)', comm_link: 'FO + VSAT OK', alarm_panel: '1 Alarm MSSR Maint' }),
+      'MSSR masih dalam overhaul rotary joint (ADS-B aktif sebagai primary). Pantau suhu TX-2 DVOR.',
+      'Kondisi cuaca cerah, shift malam berjalan lancar.',
+      'CONFIRMED', 'Budi Santoso, S.T.', fmt(0) + ' 07:05:00'
+    );
+    insShift.run(
+      bDps, fmt(0), 'PAGI', 'Putu Mahendra, A.Md.T.', '',
+      JSON.stringify([
+        { code: 'DPS-NAV-DVOR-001', name: 'DVOR/DME BLI', ch_a: 'DVOR OK', ch_b: 'DME FAULT', status: 'FAULT', note: 'Menunggu kiriman RF Driver dari JATSC' },
+        { code: 'DPS-COM-VCCS-001', name: 'VCCS Tower Bali', ch_a: 'OK', ch_b: 'OK', status: 'NORMAL', note: '18 CWP aktif lancar' },
+      ]),
+      JSON.stringify({ shelter_temp: '22.0°C', ups_load: '44%', pln_status: 'NORMAL', genset_ready: 'AUTO READY (Solar 76%)', comm_link: 'OK', alarm_panel: 'DME 435 Shutdown (NOTAM A2809/26)' }),
+      'Koordinasi pengiriman pinjam-pakai RF Driver Board DME 435 dari Cabang JATSC.',
+      'Menunggu serah terima shift Siang.',
+      'HANDED_OVER', '', null
+    );
+  }
+
+  // 4. Seed sample ATC Trouble Tickets
+  const ttCount = db.prepare('SELECT COUNT(*) c FROM trouble_tickets').get().c;
+  if (ttCount === 0) {
+    const insTt = db.prepare(`
+      INSERT INTO trouble_tickets (branch_id, equipment_id, ticket_no, reported_by, reporter_unit, priority, title, description, reported_at, responded_at, resolved_at, response_minutes, resolution_minutes, switchover_done, assigned_to, status, resolution_notes, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    const vhf = findEq('COM-VHF-001');
+    if (vhf) insTt.run(vhf.branch_id, vhf.id, 'TT-WIII-2026-001', 'Rina Kusuma (ATC Tower)', 'Tower Control CGK', 'HIGH', 'Audio RX Frekuensi 118.1 MHz Terdengar Noise Ringan', 'ATC melaporkan adanya squelch break intermiten pada posisi TWR-1 saat pesawat approach RWY 07R.', fmt(-2) + 'T14:10', fmt(-2) + 'T14:16', fmt(-2) + 'T14:55', 6, 45, 1, 'Andi Pratama, A.Md.T.', 'CLOSED', 'Dialihkan ke RX Standby (switch-over 6 menit), konektor N-type feeder dibersihkan & dikencangkan. ATC konfirmasi audio jernih.');
+    const dme = findEq('DPS-NAV-DVOR-001');
+    if (dme) insTt.run(dme.branch_id, dme.id, 'TT-WADD-2026-002', 'Nyoman Arta (APP Bali)', 'Approach Control Ngurah Rai', 'CRITICAL', 'Indikasi DME BLI Off / Tidak Terbaca di Pesawat', 'Beberapa pilot melaporkan jarak DME 116.2 MHz tidak muncul di cockpit.', fmt(-1) + 'T06:40', fmt(-1) + 'T06:45', null, 5, null, 0, 'Putu Mahendra, A.Md.T.', 'IN_REPAIR', 'NOTAM A2809/26 diterbitkan; menunggu modul RF Driver pinjaman dari JATSC.');
+  }
+
+  // 5. Seed sample RMA Module Repairs & Inter-Branch Part Transfer
+  const rmaCount = db.prepare('SELECT COUNT(*) c FROM rma_repairs').get().c;
+  if (rmaCount === 0) {
+    const insRma = db.prepare(`
+      INSERT INTO rma_repairs (branch_id, equipment_id, rma_no, part_name, part_number, serial_number, destination_type, destination_name, shipment_no, sent_date, estimated_return_date, repair_cost, status, notes, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    const dvor = findEq('NAV-DVOR-001');
+    if (dvor) insRma.run(dvor.branch_id, dvor.id, 'RMA-WIII-2026-001', 'Modulation Signal Generator Board (MSG)', 'SLX-MSG-30HZ-04', 'SLX-MSG-2020-0118', 'WORKSHOP_YIA', 'Fasilitas Maintenance AirNav YIA (Workshop Pusat)', 'SJ-WIII-2026-0412', fmt(-38), fmt(12), 14500000, 'IN_REPAIR', 'Penggantian kapasitor presisi & alignment osilator 30Hz di Workshop YIA.');
+    const mssr = findEq('SUR-MSSR-001');
+    if (mssr) insRma.run(mssr.branch_id, mssr.id, 'RMA-WIII-2026-002', 'Rotary Joint Dual Channel L-Band', 'IND-RJ-MSSR-02', 'RJ-IND-2019-0041', 'VENDOR_OEM', 'PT. Indra Sistemas Indonesia (OEM)', 'AWB-88120491', fmt(-10), fmt(45), 28000000, 'RECEIVED_AT_VENDOR', 'Overhaul seal & bearing presisi di bengkel OEM.');
+  }
+
+  const trfCount = db.prepare('SELECT COUNT(*) c FROM part_transfers').get().c;
+  if (trfCount === 0) {
+    const bCgk = getBr('WIII');
+    const bDps = getBr('WADD');
+    const spMsg = db.prepare("SELECT id, name, part_number, unit FROM spare_parts WHERE branch_id = ? LIMIT 1").get(bCgk);
+    db.prepare(`
+      INSERT INTO part_transfers (transfer_no, from_branch_id, to_branch_id, spare_part_id, part_name, part_number, quantity, unit, transfer_type, urgency, shipment_no, requested_by, approved_by, status, notes)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'PINJAM_PAKAI', 'EMERGENCY', 'CARGO-GA-2026-881', 'Putu Mahendra, A.Md.T.', 'Ir. Hendra Wijaya, M.T.', 'APPROVED_SHIPPED', 'Pinjam-pakai darurat untuk pemulihan segera fasilitas navigasi Cabang Denpasar.')
+    `).run('TRF-2026-001', bCgk, bDps, spMsg?.id || null, spMsg?.name || 'RF Driver Board DME 435', spMsg?.part_number || 'THL-DME-RFDRV-02', spMsg?.unit || 'Modul');
+  }
+
+  // 6. Seed sample Genset Hour Meter & Fuel logs
+  const hmCount = db.prepare('SELECT COUNT(*) c FROM hour_meter_logs').get().c;
+  if (hmCount === 0) {
+    const insHm = db.prepare(`
+      INSERT INTO hour_meter_logs (branch_id, equipment_id, recorded_at, running_hours, hours_delta, fuel_level_pct, fuel_added_liters, recorded_by, notes, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+    const gen1 = findEq('SUP-GEN-001');
+    if (gen1) {
+      insHm.run(gen1.branch_id, gen1.id, fmt(-14) + 'T09:00', 1468, 8, 70, 0, 'Andi Pratama, A.Md.T.', 'Warming-up mingguan & uji AMF 30 menit.');
+      insHm.run(gen1.branch_id, gen1.id, fmt(-2) + 'T09:30', 1482, 14, 82, 200, 'Andi Pratama, A.Md.T.', 'Backup pemeliharaan gardu PLN 2 jam + isi solar 200L. Mendekati servis 1500 jam (sisa 18 jam)!');
+    }
+    const gen2 = findEq('DPS-SUP-GEN-001');
+    if (gen2) {
+      insHm.run(gen2.branch_id, gen2.id, fmt(-5) + 'T08:15', 910, 6, 76, 0, 'Putu Mahendra, A.Md.T.', 'Warming-up mingguan lancar, tekanan oli 4.8 Bar.');
+    }
   }
 }

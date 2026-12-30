@@ -18,6 +18,7 @@ import {
   Plus,
   Printer,
   QrCode,
+  ShieldCheck,
   ShoppingCart,
   Trash2,
   Upload,
@@ -60,7 +61,7 @@ import {
   type InlinePartDraft,
 } from '../components/MultiPartReplacementInput';
 
-type TabKey = 'timeline' | 'specs' | 'maintenance' | 'parts' | 'schedules' | 'attachments' | 'qr';
+type TabKey = 'timeline' | 'specs' | 'redundancy' | 'maintenance' | 'parts' | 'schedules' | 'attachments' | 'qr';
 
 export function EquipmentDetailPage() {
   const { id } = useParams();
@@ -82,6 +83,26 @@ export function EquipmentDetailPage() {
   const [spareParts, setSpareParts] = useState<SparePart[]>([]);
   const [maintInlineParts, setMaintInlineParts] = useState<InlinePartDraft[]>([]);
   const [pmInlineParts, setPmInlineParts] = useState<InlinePartDraft[]>([]);
+
+  // Redundancy & Config Change state (Feature #4)
+  const [redForm, setRedForm] = useState({
+    redundancy_mode: 'DUAL_ACTIVE_STANDBY',
+    channel_a_status: 'NORMAL',
+    channel_b_status: 'STANDBY',
+    active_channel: 'A',
+    firmware_version: '',
+  });
+  const [cfgForm, setCfgForm] = useState({
+    change_date: new Date().toISOString().slice(0, 10),
+    change_type: 'FIRMWARE',
+    version_before: '',
+    version_after: '',
+    change_reason: '',
+    rollback_plan: '',
+    approved_by: '',
+    notes: '',
+  });
+  const [redMsg, setRedMsg] = useState('');
 
   // Quick PM Schedule create form
   const [pmForm, setPmForm] = useState({
@@ -159,6 +180,15 @@ export function EquipmentDetailPage() {
     setError('');
     try {
       const data = await api.get<EquipmentDetailResponse>(`/equipment/${id}`);
+      const eq = data.equipment;
+      setRedForm({
+        redundancy_mode: eq.redundancy_mode || 'DUAL_ACTIVE_STANDBY',
+        channel_a_status: eq.channel_a_status || 'NORMAL',
+        channel_b_status: eq.channel_b_status || 'STANDBY',
+        active_channel: eq.active_channel || 'A',
+        firmware_version: eq.firmware_version || '',
+      });
+      setCfgForm((f) => ({ ...f, version_before: eq.firmware_version || '' }));
       setDetail(data);
       const url = `${window.location.origin}/equipment/${data.equipment.id}`;
       const qr = await QRCode.toDataURL(url, { width: 280, margin: 1, color: { dark: '#0B2545', light: '#FFFFFF' } });
@@ -564,6 +594,7 @@ export function EquipmentDetailPage() {
         {[
           { key: 'timeline', label: `Timeline Siklus Hidup (${timeline.length})`, icon: Clock },
           { key: 'specs', label: 'Identitas & Pengadaan', icon: FileText },
+          { key: 'redundancy', label: `Redundansi & Konfigurasi (${detail.config_changes?.length || 0})`, icon: ShieldCheck },
           { key: 'maintenance', label: `Pemeliharaan (${maintenance.length})`, icon: Wrench },
           { key: 'parts', label: `Ganti Part (${replacements.length})`, icon: Cpu },
           { key: 'schedules', label: `Jadwal PM (${schedules.length})`, icon: Calendar },
@@ -586,6 +617,173 @@ export function EquipmentDetailPage() {
           );
         })}
       </div>
+
+      {/* TAB: REDUNDANCY (MAIN/STANDBY CH A/B) & FIRMWARE/CONFIG CHANGE MANAGEMENT */}
+      {tab === 'redundancy' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
+            <h2 className="text-base font-bold text-slate-900">Status Redundansi (Main / Standby Channel A &amp; B)</h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Pantau kesehatan Channel A dan Channel B secara terpisah untuk membedakan <em>Loss of Redundancy</em> vs <em>Total Outage</em>.
+            </p>
+            {redMsg && (
+              <div className="mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                {redMsg}
+              </div>
+            )}
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div className={`rounded-xl border p-3.5 ${eq.channel_a_status === 'FAULT' ? 'border-rose-300 bg-rose-50' : eq.channel_a_status === 'DEGRADED' ? 'border-amber-300 bg-amber-50' : 'border-emerald-200 bg-emerald-50/60'}`}>
+                <p className="text-[10px] font-bold uppercase text-slate-500">Channel A (TX-1 / Node A)</p>
+                <p className="mt-1 font-mono text-base font-extrabold text-slate-900">{eq.channel_a_status || 'NORMAL'}</p>
+                {eq.active_channel === 'A' || eq.active_channel === 'BOTH' ? (
+                  <span className="mt-1 inline-block rounded bg-[#0B2545] px-2 py-0.5 text-[9px] font-bold text-sky-300">ACTIVE / ON-AIR</span>
+                ) : null}
+              </div>
+              <div className={`rounded-xl border p-3.5 ${eq.channel_b_status === 'FAULT' ? 'border-rose-300 bg-rose-50' : eq.channel_b_status === 'DEGRADED' ? 'border-amber-300 bg-amber-50' : eq.channel_b_status === 'NONE' ? 'border-slate-200 bg-slate-50' : 'border-sky-200 bg-sky-50/60'}`}>
+                <p className="text-[10px] font-bold uppercase text-slate-500">Channel B (TX-2 / Node B)</p>
+                <p className="mt-1 font-mono text-base font-extrabold text-slate-900">{eq.channel_b_status || 'STANDBY'}</p>
+                {eq.active_channel === 'B' || eq.active_channel === 'BOTH' ? (
+                  <span className="mt-1 inline-block rounded bg-[#0B2545] px-2 py-0.5 text-[9px] font-bold text-sky-300">ACTIVE / ON-AIR</span>
+                ) : null}
+              </div>
+            </div>
+
+            {canEdit && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await api.put(`/equipment/${eq.id}/redundancy`, redForm);
+                  setRedMsg('Status redundansi Channel A/B & versi firmware diperbarui.');
+                  load();
+                }}
+                className="mt-4 grid grid-cols-2 gap-3 border-t border-slate-100 pt-4 text-xs"
+              >
+                <div className="col-span-2">
+                  <label className="mb-1 block font-semibold text-slate-700">Mode Redundansi</label>
+                  <select value={redForm.redundancy_mode} onChange={(e) => setRedForm({ ...redForm, redundancy_mode: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                    <option value="DUAL_ACTIVE_STANDBY">Dual Redundant (Main / Standby)</option>
+                    <option value="DUAL_ACTIVE_ACTIVE">Dual Active-Active / Cluster</option>
+                    <option value="SINGLE">Single Channel / Standalone</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">Status Channel A</label>
+                  <select value={redForm.channel_a_status} onChange={(e) => setRedForm({ ...redForm, channel_a_status: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                    <option value="NORMAL">NORMAL</option>
+                    <option value="STANDBY">STANDBY</option>
+                    <option value="DEGRADED">DEGRADED</option>
+                    <option value="FAULT">FAULT / U/S</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">Status Channel B</label>
+                  <select value={redForm.channel_b_status} onChange={(e) => setRedForm({ ...redForm, channel_b_status: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                    <option value="STANDBY">STANDBY</option>
+                    <option value="NORMAL">NORMAL</option>
+                    <option value="DEGRADED">DEGRADED</option>
+                    <option value="FAULT">FAULT / U/S</option>
+                    <option value="NONE">NONE (Single)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">Channel Aktif (On-Air)</label>
+                  <select value={redForm.active_channel} onChange={(e) => setRedForm({ ...redForm, active_channel: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                    <option value="A">Channel A</option>
+                    <option value="B">Channel B</option>
+                    <option value="BOTH">A &amp; B (Cluster / Active-Active)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-semibold text-slate-700">Versi Firmware / Software</label>
+                  <input value={redForm.firmware_version} onChange={(e) => setRedForm({ ...redForm, firmware_version: e.target.value })} placeholder="v4.12 / R7.4" className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs" />
+                </div>
+                <div className="col-span-2">
+                  <button type="submit" className="rounded-xl bg-[#0B2545] px-4 py-2 text-xs font-bold text-white hover:bg-[#134074]">
+                    Simpan Status Channel A/B
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs">
+            <h2 className="text-base font-bold text-slate-900">Change Management (Firmware / Software / Parameter)</h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Catatan perubahan versi firmware, patch OS, atau adaptasi AIRAC beserta rencana rollback (standar CASR 171).
+            </p>
+            {canEdit && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await api.post(`/equipment/${eq.id}/config-changes`, cfgForm);
+                  setCfgForm((f) => ({ ...f, version_after: '', change_reason: '', rollback_plan: '', notes: '' }));
+                  setRedMsg('Riwayat perubahan konfigurasi/firmware dicatat.');
+                  load();
+                }}
+                className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+              >
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Jenis Perubahan</label>
+                  <select value={cfgForm.change_type} onChange={(e) => setCfgForm({ ...cfgForm, change_type: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs">
+                    <option value="FIRMWARE">Firmware Update</option>
+                    <option value="SOFTWARE">Software / OS Patch</option>
+                    <option value="PARAMETER">Parameter / Adaptasi AIRAC</option>
+                    <option value="HARDWARE_MOD">Modifikasi Hardware</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Tanggal</label>
+                  <input type="date" value={cfgForm.change_date} onChange={(e) => setCfgForm({ ...cfgForm, change_date: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Versi Sebelum</label>
+                  <input value={cfgForm.version_before} onChange={(e) => setCfgForm({ ...cfgForm, version_before: e.target.value })} className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold">Versi Sesudah *</label>
+                  <input required value={cfgForm.version_after} onChange={(e) => setCfgForm({ ...cfgForm, version_after: e.target.value })} placeholder="v4.15 / AIRAC 2612" className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs" />
+                </div>
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[11px] font-semibold">Alasan Perubahan *</label>
+                  <input required value={cfgForm.change_reason} onChange={(e) => setCfgForm({ ...cfgForm, change_reason: e.target.value })} placeholder="Patch keamanan / pembaruan data sektor" className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs" />
+                </div>
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[11px] font-semibold">Rencana Rollback</label>
+                  <input value={cfgForm.rollback_plan} onChange={(e) => setCfgForm({ ...cfgForm, rollback_plan: e.target.value })} placeholder="Image backup tersimpan di Node B / NAS" className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs" />
+                </div>
+                <div className="col-span-2">
+                  <button type="submit" className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-700">
+                    + Catat Perubahan Konfigurasi
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="mt-4 space-y-2.5">
+              {(detail.config_changes || []).length === 0 ? (
+                <p className="py-4 text-center text-xs text-slate-400">Belum ada riwayat perubahan konfigurasi/firmware.</p>
+              ) : (
+                (detail.config_changes || []).map((c) => (
+                  <div key={c.id} className="rounded-xl border border-slate-200 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="rounded bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-bold text-indigo-700">
+                        {c.change_type}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500">{formatDate(c.change_date)}</span>
+                    </div>
+                    <p className="mt-1 font-mono font-bold text-[#0B2545]">
+                      {c.version_before || '—'} → {c.version_after}
+                    </p>
+                    <p className="mt-0.5 text-slate-700">{c.change_reason}</p>
+                    {c.rollback_plan && <p className="mt-0.5 text-[11px] text-slate-500">Rollback: {c.rollback_plan}</p>}
+                    <p className="mt-1 text-[10px] text-slate-400">Oleh: {c.performed_by}{c.approved_by ? ` • Disetujui: ${c.approved_by}` : ''}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: UNIFIED LIFECYCLE TIMELINE */}
       {tab === 'timeline' && (

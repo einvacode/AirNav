@@ -218,6 +218,12 @@ router.get('/:id', requireAuth, (req, res) => {
     ORDER BY a.uploaded_at DESC, a.id DESC
   `).all(id);
 
+  const config_changes = db.prepare(`
+    SELECT * FROM config_changes
+    WHERE equipment_id = ?
+    ORDER BY change_date DESC, id DESC
+  `).all(id);
+
   // Build unified chronological lifecycle timeline
   const timeline = [];
   if (equipment.purchase_date) {
@@ -303,6 +309,7 @@ router.get('/:id', requireAuth, (req, res) => {
     replacements,
     schedules,
     attachments,
+    config_changes,
     timeline,
     summary: {
       maintenance_count: maintenance.length,
@@ -446,6 +453,92 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
     }
     res.status(500).json({ error: err.message });
   }
+});
+
+// PUT /api/equipment/:id/redundancy (Quick update Channel A/B, Active Channel & Firmware)
+router.put('/:id/redundancy', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) return res.status(403).json({ error: 'Akses ditolak.' });
+
+  const b = req.body || {};
+  db.prepare(`
+    UPDATE equipment
+    SET redundancy_mode = ?, channel_a_status = ?, channel_b_status = ?,
+        active_channel = ?, firmware_version = ?, updated_at = datetime('now', 'localtime')
+    WHERE id = ?
+  `).run(
+    b.redundancy_mode ?? existing.redundancy_mode,
+    b.channel_a_status ?? existing.channel_a_status,
+    b.channel_b_status ?? existing.channel_b_status,
+    b.active_channel ?? existing.active_channel,
+    b.firmware_version !== undefined ? String(b.firmware_version).trim() : (existing.firmware_version || ''),
+    id
+  );
+  const updated = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  logAudit(req, {
+    branchId: existing.branch_id,
+    action: 'UPDATE',
+    entityType: 'equipment',
+    entityId: id,
+    entityCode: existing.code,
+    summary: `Update Redundansi ${existing.code}: Ch-A=${updated.channel_a_status}, Ch-B=${updated.channel_b_status}, Aktif=${updated.active_channel}.`,
+    before: { channel_a_status: existing.channel_a_status, channel_b_status: existing.channel_b_status, active_channel: existing.active_channel },
+    after: { channel_a_status: updated.channel_a_status, channel_b_status: updated.channel_b_status, active_channel: updated.active_channel },
+  });
+  res.json(updated);
+});
+
+// POST /api/equipment/:id/config-changes (Log Firmware / Software / Parameter Change Management)
+router.post('/:id/config-changes', requireAuth, requireRole('hq_admin', 'branch_admin', 'technician'), (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM equipment WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Peralatan tidak ditemukan.' });
+  if (!hasBranchAccess(req, existing.branch_id)) return res.status(403).json({ error: 'Akses ditolak.' });
+
+  const b = req.body || {};
+  if (!b.version_after || !b.change_reason) {
+    return res.status(400).json({ error: 'Versi baru dan alasan perubahan konfigurasi wajib diisi.' });
+  }
+  const info = db
+    .prepare(`
+      INSERT INTO config_changes (
+        branch_id, equipment_id, change_date, change_type, version_before, version_after,
+        change_reason, rollback_plan, performed_by, approved_by, notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    .run(
+      existing.branch_id,
+      id,
+      b.change_date || new Date().toISOString().slice(0, 10),
+      b.change_type || 'FIRMWARE',
+      String(b.version_before || existing.firmware_version || '').trim(),
+      String(b.version_after).trim(),
+      String(b.change_reason).trim(),
+      String(b.rollback_plan || '').trim(),
+      String(b.performed_by || req.user.full_name).trim(),
+      String(b.approved_by || '').trim(),
+      String(b.notes || '').trim(),
+      req.user.id
+    );
+
+  // Sync latest firmware/software version onto equipment card automatically
+  if (['FIRMWARE', 'SOFTWARE'].includes(b.change_type || 'FIRMWARE')) {
+    db.prepare("UPDATE equipment SET firmware_version = ?, updated_at = datetime('now', 'localtime') WHERE id = ?")
+      .run(String(b.version_after).trim(), id);
+  }
+
+  const created = db.prepare('SELECT * FROM config_changes WHERE id = ?').get(info.lastInsertRowid);
+  logAudit(req, {
+    branchId: existing.branch_id,
+    action: 'CONFIG_CHANGE',
+    entityType: 'equipment',
+    entityId: id,
+    entityCode: existing.code,
+    summary: `Perubahan ${created.change_type} pada ${existing.code}: ${created.version_before || '-'} → ${created.version_after} (${created.change_reason}).`,
+  });
+  res.status(201).json(created);
 });
 
 // DELETE /api/equipment/:id (HQ Admin or Branch Admin for own branch)

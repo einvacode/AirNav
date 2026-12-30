@@ -136,6 +136,14 @@ export interface Equipment {
   frequency: string;
   power_rating: string;
   specs_notes: string;
+  redundancy_mode?: 'SINGLE' | 'DUAL_ACTIVE_STANDBY' | 'DUAL_ACTIVE_ACTIVE';
+  channel_a_status?: 'NORMAL' | 'STANDBY' | 'DEGRADED' | 'FAULT';
+  channel_b_status?: 'NORMAL' | 'STANDBY' | 'DEGRADED' | 'FAULT' | 'NONE';
+  active_channel?: 'A' | 'B' | 'BOTH';
+  firmware_version?: string;
+  current_running_hours?: number;
+  service_interval_hours?: number;
+  next_service_hours?: number;
   created_at: string;
   updated_at: string;
   maintenance_count?: number;
@@ -420,6 +428,141 @@ export interface NcrCapaItem {
   is_overdue: boolean;
 }
 
+export interface ConfigChangeLog {
+  id: number;
+  equipment_id: number;
+  change_date: string;
+  change_type: 'FIRMWARE' | 'SOFTWARE' | 'PARAMETER' | 'HARDWARE_MOD';
+  version_before: string;
+  version_after: string;
+  change_reason: string;
+  rollback_plan: string;
+  performed_by: string;
+  approved_by: string;
+  notes: string;
+}
+
+export interface ShiftHandover {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
+  shift_date: string;
+  shift_name: 'PAGI' | 'SIANG' | 'MALAM';
+  outgoing_tech: string;
+  incoming_tech: string;
+  equipment_checks: { code: string; name: string; ch_a: string; ch_b: string; status: string; note: string }[];
+  facility_checks: Record<string, string>;
+  outstanding_issues: string;
+  notes: string;
+  status: 'DRAFT' | 'HANDED_OVER' | 'CONFIRMED';
+  confirmed_by: string;
+  confirmed_at: string | null;
+}
+
+export interface TroubleTicket {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
+  equipment_id?: number | null;
+  equipment_code?: string;
+  equipment_name?: string;
+  ticket_no: string;
+  reported_by: string;
+  reporter_unit: string;
+  priority: 'CRITICAL' | 'HIGH' | 'NORMAL';
+  title: string;
+  description: string;
+  reported_at: string;
+  responded_at: string | null;
+  resolved_at: string | null;
+  response_minutes: number | null;
+  resolution_minutes: number | null;
+  switchover_done: number;
+  linked_maintenance_id: number | null;
+  linked_wo_no?: string;
+  assigned_to: string;
+  status: 'OPEN' | 'RESPONDED' | 'IN_REPAIR' | 'RESOLVED' | 'CLOSED';
+  resolution_notes: string;
+}
+
+export interface RmaRepair {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  equipment_id?: number | null;
+  equipment_code?: string;
+  equipment_name?: string;
+  rma_no: string;
+  part_name: string;
+  part_number: string;
+  serial_number: string;
+  destination_type: 'WORKSHOP_YIA' | 'VENDOR_OEM' | 'LAB_KALIBRASI';
+  destination_name: string;
+  shipment_no: string;
+  sent_date: string;
+  estimated_return_date: string | null;
+  returned_date: string | null;
+  repair_cost: number;
+  status: 'SENT' | 'RECEIVED_AT_VENDOR' | 'IN_REPAIR' | 'RETURNED' | 'COMPLETED_SERVICEABLE' | 'BER_SCRAP';
+  notes: string;
+}
+
+export interface PartTransfer {
+  id: number;
+  transfer_no: string;
+  from_branch_id: number;
+  to_branch_id: number;
+  from_branch_code?: string;
+  from_branch_name?: string;
+  to_branch_code?: string;
+  to_branch_name?: string;
+  spare_part_id?: number | null;
+  part_name: string;
+  part_number: string;
+  quantity: number;
+  unit: string;
+  transfer_type: 'PINJAM_PAKAI' | 'MUTASI_PERMANEN';
+  urgency: 'EMERGENCY' | 'NORMAL';
+  shipment_no: string;
+  requested_by: string;
+  approved_by: string;
+  received_by: string;
+  status: 'REQUESTED' | 'APPROVED_SHIPPED' | 'RECEIVED' | 'RETURNED' | 'REJECTED';
+  notes: string;
+  created_at: string;
+}
+
+export interface HourMeterEquipment {
+  id: number;
+  code: string;
+  name: string;
+  category: EquipmentCategory;
+  branch_code?: string;
+  location: string;
+  current_running_hours: number;
+  service_interval_hours: number;
+  next_service_hours: number;
+  hours_remaining: number | null;
+  hm_status: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK' | 'UNTRACKED';
+}
+
+export interface HourMeterLog {
+  id: number;
+  equipment_id: number;
+  equipment_code?: string;
+  equipment_name?: string;
+  branch_code?: string;
+  recorded_at: string;
+  running_hours: number;
+  hours_delta: number;
+  fuel_level_pct: number | null;
+  fuel_added_liters: number;
+  recorded_by: string;
+  notes: string;
+}
+
 export interface EquipmentOption {
   id: number;
   code: string;
@@ -437,6 +580,7 @@ export interface EquipmentDetailResponse {
   replacements: PartReplacement[];
   schedules: PmSchedule[];
   attachments: Attachment[];
+  config_changes?: ConfigChangeLog[];
   timeline: TimelineItem[];
   summary: {
     maintenance_count: number;

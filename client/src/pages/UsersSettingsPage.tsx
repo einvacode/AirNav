@@ -13,6 +13,8 @@ import {
   UserCheck,
   UserCircle2,
   UserX,
+  Bell,
+  Send,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -53,6 +55,21 @@ export function UsersSettingsPage() {
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const docInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Operational Alert Notifications (Telegram / WhatsApp Webhook — Feature #6)
+  const [notifyForm, setNotifyForm] = useState({
+    notify_enabled: false,
+    telegram_bot_token: '',
+    telegram_has_token: false,
+    telegram_token_preview: '',
+    telegram_chat_id: '',
+    webhook_url: '',
+    notify_on_fault: true,
+    notify_on_ticket: true,
+    notify_on_rts: false,
+    notify_on_notam: true,
+  });
+  const [testingNotify, setTestingNotify] = useState(false);
 
   // Create / Edit user form (HQ Admin / Branch Admin)
   const [uForm, setUForm] = useState({
@@ -109,7 +126,13 @@ export function UsersSettingsPage() {
 
   useEffect(() => {
     loadUsers();
-  }, [canManageUsers, activeBranchId]);
+    if (isHqAdmin) {
+      api
+        .get<any>('/auth/notifications')
+        .then((n) => setNotifyForm((f) => ({ ...f, ...n, telegram_bot_token: '' })))
+        .catch(() => {});
+    }
+  }, [canManageUsers, activeBranchId, isHqAdmin]);
 
   const flash = (msg: string, isErr = false) => {
     if (isErr) {
@@ -755,6 +778,123 @@ export function UsersSettingsPage() {
             )}
           </form>
         </div>
+
+        {/* Operational Alert Notifications Card (Telegram Bot & WhatsApp/Webhook Gateway) */}
+        {isHqAdmin && (
+          <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-xs lg:col-span-2">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bell className="h-5 w-5 text-sky-700" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Notifikasi Real-Time Otomatis (Telegram Bot &amp; WhatsApp Webhook)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Kirim alert otomatis ke grup Telegram atau WhatsApp Gateway (Fonnte/WAHA/Wablas/n8n) saat alat FAULT, NOTAM terbit, atau Tiket ATC masuk.
+                  </p>
+                </div>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-sky-50 px-3 py-1.5 text-xs font-bold text-[#0B2545] ring-1 ring-sky-200">
+                <input
+                  type="checkbox"
+                  checked={notifyForm.notify_enabled}
+                  onChange={(e) => setNotifyForm({ ...notifyForm, notify_enabled: e.target.checked })}
+                />
+                Aktifkan Alert Otomatis
+              </label>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                try {
+                  const res = await api.put<any>('/auth/notifications', notifyForm);
+                  setNotifyForm((f) => ({ ...f, ...res.settings, telegram_bot_token: '' }));
+                  flash(res.message);
+                } catch (err: any) {
+                  flash(err.message, true);
+                }
+              }}
+              className="grid grid-cols-1 gap-3.5 sm:grid-cols-3"
+            >
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  Telegram Bot Token{' '}
+                  {notifyForm.telegram_has_token && (
+                    <span className="font-mono text-[10px] font-normal text-emerald-700">({notifyForm.telegram_token_preview})</span>
+                  )}
+                </label>
+                <input
+                  type="password"
+                  value={notifyForm.telegram_bot_token}
+                  onChange={(e) => setNotifyForm({ ...notifyForm, telegram_bot_token: e.target.value })}
+                  placeholder={notifyForm.telegram_has_token ? 'Kosongkan jika tidak diganti' : '123456:ABC-DEF...'}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">Telegram Chat ID / Group ID</label>
+                <input
+                  value={notifyForm.telegram_chat_id}
+                  onChange={(e) => setNotifyForm({ ...notifyForm, telegram_chat_id: e.target.value })}
+                  placeholder="-1001234567890"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">WhatsApp / Webhook URL (Opsional)</label>
+                <input
+                  value={notifyForm.webhook_url}
+                  onChange={(e) => setNotifyForm({ ...notifyForm, webhook_url: e.target.value })}
+                  placeholder="https://n8n-anda/webhook/sipal-wa"
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-4 text-xs sm:col-span-3">
+                <label className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                  <input type="checkbox" checked={notifyForm.notify_on_fault} onChange={(e) => setNotifyForm({ ...notifyForm, notify_on_fault: e.target.checked })} />
+                  Alert Alat FAULT
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                  <input type="checkbox" checked={notifyForm.notify_on_notam} onChange={(e) => setNotifyForm({ ...notifyForm, notify_on_notam: e.target.checked })} />
+                  Alert NOTAM Terbit
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                  <input type="checkbox" checked={notifyForm.notify_on_ticket} onChange={(e) => setNotifyForm({ ...notifyForm, notify_on_ticket: e.target.checked })} />
+                  Alert Tiket Gangguan ATC
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-700">
+                  <input type="checkbox" checked={notifyForm.notify_on_rts} onChange={(e) => setNotifyForm({ ...notifyForm, notify_on_rts: e.target.checked })} />
+                  Alert Sertifikat RTS Terbit
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-2 sm:col-span-3">
+                <button type="submit" className="rounded-xl bg-[#0B2545] px-5 py-2 text-xs font-bold text-white hover:bg-[#134074]">
+                  Simpan Pengaturan Notifikasi
+                </button>
+                <button
+                  type="button"
+                  disabled={testingNotify}
+                  onClick={async () => {
+                    setTestingNotify(true);
+                    try {
+                      const res = await api.post<any>('/auth/notifications/test');
+                      flash(res.message);
+                    } catch (err: any) {
+                      flash(err.message, true);
+                    } finally {
+                      setTestingNotify(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  <Send className="h-3.5 w-3.5 text-sky-600" />
+                  {testingNotify ? 'Mengirim Tes...' : 'Kirim Pesan Tes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </div>
 
       {/* Add / Edit User Modal */}

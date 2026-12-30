@@ -18,6 +18,7 @@ import {
   ClipboardCheck,
 } from 'lucide-react';
 import { api, downloadExcel } from '../lib/api';
+import { postWithOfflineQueue } from '../lib/offlineQueue';
 import { useAuth } from '../context/AuthContext';
 import type { AmoStatus, MaintenanceLog, PaginatedResponse, SparePart, TaskMeasurementRow, TestEquipment } from '../types';
 import { CategoryBadge, MaintTypeBadge, StatusBadge } from '../components/Badges';
@@ -172,37 +173,47 @@ export function MaintenancePage() {
     setBannerErr('');
     setBannerWarn([]);
     try {
-      const created: any = await api.post('/maintenance', {
-        equipment_id: Number(form.equipment_id),
-        type: form.type,
-        work_order_no: form.work_order_no,
-        doc_reference: form.doc_reference,
-        notam_number: form.notam_number,
-        title: form.title,
-        start_date: form.start_date,
-        end_date: form.end_date || null,
-        downtime_minutes: Number(form.downtime_minutes) || 0,
-        symptoms: form.symptoms,
-        root_cause: form.root_cause,
-        actions_taken: form.actions_taken,
-        measurements: form.measurements,
-        condition_after: form.condition_after,
-        technician_name: form.technician_name,
-        supervisor_name: form.supervisor_name,
-        cost: Number(form.cost) || 0,
-        notes: form.notes,
-        tools_used_ids: selectedToolIds,
-        task_measurements: taskRows,
-        part_replacements: serializePartDrafts(inlineParts),
-      });
+      const result = await postWithOfflineQueue<any>(
+        '/maintenance',
+        {
+          equipment_id: Number(form.equipment_id),
+          type: form.type,
+          work_order_no: form.work_order_no,
+          doc_reference: form.doc_reference,
+          notam_number: form.notam_number,
+          title: form.title,
+          start_date: form.start_date,
+          end_date: form.end_date || null,
+          downtime_minutes: Number(form.downtime_minutes) || 0,
+          symptoms: form.symptoms,
+          root_cause: form.root_cause,
+          actions_taken: form.actions_taken,
+          measurements: form.measurements,
+          condition_after: form.condition_after,
+          technician_name: form.technician_name,
+          supervisor_name: form.supervisor_name,
+          cost: Number(form.cost) || 0,
+          notes: form.notes,
+          tools_used_ids: selectedToolIds,
+          task_measurements: taskRows,
+          part_replacements: serializePartDrafts(inlineParts),
+        },
+        `Log Pemeliharaan: ${form.title}`
+      );
 
       setModalOpen(false);
       setInlineParts([]);
       setSelectedToolIds([]);
       setTaskRows([]);
-      setBannerMsg(`Log pemeliharaan ${created.work_order_no || ''} tersimpan (Status AMO: Menunggu Verifikasi RTS).`);
-      if (Array.isArray(created.amo_warnings) && created.amo_warnings.length > 0) {
-        setBannerWarn(created.amo_warnings);
+      if (result.queued) {
+        setBannerMsg('Perangkat sedang OFFLINE — log pemeliharaan disimpan aman ke Antrean Sync dan akan terkirim otomatis saat sinyal kembali!');
+      } else {
+        const created = result.data || {};
+        setBannerMsg(`Log pemeliharaan ${created.work_order_no || ''} tersimpan (Status AMO: Menunggu Verifikasi RTS).`);
+        if (Array.isArray(created.amo_warnings) && created.amo_warnings.length > 0) {
+          setBannerWarn(created.amo_warnings);
+        }
+        load();
       }
       setForm((f) => ({
         ...f,

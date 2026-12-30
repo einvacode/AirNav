@@ -45,6 +45,12 @@ const TABLES_IN_ORDER = [
   'test_equipment',
   'flight_calibrations',
   'ncr_capa',
+  'shift_handovers',
+  'trouble_tickets',
+  'rma_repairs',
+  'part_transfers',
+  'hour_meter_logs',
+  'config_changes',
   'audit_logs',
 ];
 
