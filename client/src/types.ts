@@ -186,6 +186,7 @@ export interface MaintenanceLog {
   is_locked?: number;
   created_by?: number | null;
   doc_reference?: string;
+  notam_number?: string;
   tools_used?: ToolUsedSnapshot[];
   task_measurements?: TaskMeasurementRow[];
 }
@@ -366,6 +367,57 @@ export interface AtsepPersonnelItem extends User {
   ratings_list: string[];
   atsep_status: AtsepComplianceStatus;
   days_remaining: number | null;
+}
+
+export interface FlightCalibration {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
+  equipment_id: number;
+  equipment_code?: string;
+  equipment_name?: string;
+  equipment_category?: EquipmentCategory;
+  equipment_location?: string;
+  cal_type: 'FLIGHT_CHECK' | 'GROUND_CHECK' | 'COMMISSIONING_FC' | 'SPECIAL_FC';
+  cal_date: string;
+  next_due_date: string;
+  interval_days: number;
+  aircraft_reg: string;
+  inspector_agency: string;
+  report_number: string;
+  result: 'UNRESTRICTED' | 'RESTRICTED' | 'UNUSABLE';
+  key_parameters: string;
+  notes: string;
+  days_remaining: number | null;
+  due_status: 'OVERDUE' | 'DUE_SOON' | 'ON_TRACK';
+}
+
+export interface NcrCapaItem {
+  id: number;
+  branch_id?: number | null;
+  branch_code?: string;
+  branch_name?: string;
+  equipment_id?: number | null;
+  equipment_code?: string;
+  equipment_name?: string;
+  ncr_no: string;
+  source: 'INTERNAL_AUDIT' | 'DJPU_AUDIT' | 'OCCURRENCE' | 'INSPECTION' | 'SMS_HAZARD';
+  severity: 'MAJOR' | 'MINOR' | 'OBSERVATION';
+  title: string;
+  finding_description: string;
+  regulatory_ref: string;
+  root_cause: string;
+  corrective_action: string;
+  preventive_action: string;
+  pic_name: string;
+  due_date: string | null;
+  status: 'OPEN' | 'IN_PROGRESS' | 'VERIFICATION' | 'CLOSED';
+  closed_by: string;
+  closed_at: string | null;
+  verification_notes: string;
+  days_remaining: number | null;
+  is_overdue: boolean;
 }
 
 export interface EquipmentOption {

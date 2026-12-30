@@ -225,6 +225,48 @@ export function initDatabase() {
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS flight_calibrations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER NOT NULL REFERENCES equipment(id) ON DELETE CASCADE,
+      cal_type TEXT NOT NULL DEFAULT 'FLIGHT_CHECK' CHECK(cal_type IN ('FLIGHT_CHECK', 'GROUND_CHECK', 'COMMISSIONING_FC', 'SPECIAL_FC')),
+      cal_date TEXT NOT NULL,
+      next_due_date TEXT NOT NULL,
+      interval_days INTEGER NOT NULL DEFAULT 180,
+      aircraft_reg TEXT DEFAULT '',
+      inspector_agency TEXT DEFAULT 'Balai Kalibrasi Fasilitas Penerbangan (BKFP)',
+      report_number TEXT DEFAULT '',
+      result TEXT NOT NULL DEFAULT 'UNRESTRICTED' CHECK(result IN ('UNRESTRICTED', 'RESTRICTED', 'UNUSABLE')),
+      key_parameters TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS ncr_capa (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      branch_id INTEGER REFERENCES branches(id) ON DELETE SET NULL,
+      equipment_id INTEGER REFERENCES equipment(id) ON DELETE SET NULL,
+      ncr_no TEXT UNIQUE NOT NULL,
+      source TEXT NOT NULL DEFAULT 'INTERNAL_AUDIT' CHECK(source IN ('INTERNAL_AUDIT', 'DJPU_AUDIT', 'OCCURRENCE', 'INSPECTION', 'SMS_HAZARD')),
+      severity TEXT NOT NULL DEFAULT 'MINOR' CHECK(severity IN ('MAJOR', 'MINOR', 'OBSERVATION')),
+      title TEXT NOT NULL,
+      finding_description TEXT NOT NULL,
+      regulatory_ref TEXT DEFAULT '',
+      root_cause TEXT DEFAULT '',
+      corrective_action TEXT DEFAULT '',
+      preventive_action TEXT DEFAULT '',
+      pic_name TEXT DEFAULT '',
+      due_date TEXT,
+      status TEXT NOT NULL DEFAULT 'OPEN' CHECK(status IN ('OPEN', 'IN_PROGRESS', 'VERIFICATION', 'CLOSED')),
+      closed_by TEXT DEFAULT '',
+      closed_at TEXT,
+      verification_notes TEXT DEFAULT '',
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
     CREATE TABLE IF NOT EXISTS audit_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -259,6 +301,7 @@ export function initDatabase() {
   ensureMultiTenantBranchesAndData();
   ensureAmoPhase1Defaults();
   ensureAmoPhase2Defaults();
+  ensureAmoPhase3Defaults();
 }
 
 function addColumnIfMissing(table, colDef) {
@@ -357,6 +400,9 @@ function runMigrations() {
   addColumnIfMissing('maintenance_logs', "tools_used_json TEXT DEFAULT '[]'");
   addColumnIfMissing('maintenance_logs', "task_measurements_json TEXT DEFAULT '[]'");
 
+  // AMO Phase 3 — NOTAM reference on maintenance outages
+  addColumnIfMissing('maintenance_logs', "notam_number TEXT DEFAULT ''");
+
   // AMO Phase 2 — Spare Part Tagging (Serviceable/Quarantine/Unserviceable), Batch/CoC & Shelf-Life
   addColumnIfMissing('spare_parts', "amo_condition TEXT NOT NULL DEFAULT 'SERVICEABLE'");
   addColumnIfMissing('spare_parts', "batch_lot_no TEXT DEFAULT ''");
@@ -381,6 +427,9 @@ function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_sp_branch_cat ON spare_parts(branch_id, category, stock_qty);
     CREATE INDEX IF NOT EXISTS idx_sp_amo_cond ON spare_parts(amo_condition, shelf_life_until);
     CREATE INDEX IF NOT EXISTS idx_tools_branch_due ON test_equipment(branch_id, status, next_cal_due);
+    CREATE INDEX IF NOT EXISTS idx_fc_branch_due ON flight_calibrations(branch_id, next_due_date);
+    CREATE INDEX IF NOT EXISTS idx_fc_eq ON flight_calibrations(equipment_id, cal_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_ncr_branch_status ON ncr_capa(branch_id, status, severity);
     CREATE INDEX IF NOT EXISTS idx_users_branch ON users(branch_id);
     CREATE INDEX IF NOT EXISTS idx_users_atsep_valid ON users(atsep_valid_until);
     CREATE INDEX IF NOT EXISTS idx_att_eq ON attachments(equipment_id);
@@ -1386,5 +1435,121 @@ function ensureAmoPhase2Defaults() {
       SET doc_reference = ?, tools_used_json = ?, task_measurements_json = ?
       WHERE id = ?
     `).run('AMM-RS-M3TR-4200 Rev. 4.1 / SOP-CNS-VHF-01', toolsJson, taskJson, sampleLog.id);
+  }
+}
+
+function ensureAmoPhase3Defaults() {
+  const today = new Date();
+  const fmt = (daysOffset) => addDays(today, daysOffset);
+
+  // 1. Seed NOTAM numbers on existing major outage/calibration logs (idempotent)
+  db.prepare("UPDATE maintenance_logs SET notam_number = 'A2741/26 NOTAMN' WHERE work_order_no = 'WO-2026-0244' AND (notam_number IS NULL OR notam_number = '')").run();
+  db.prepare("UPDATE maintenance_logs SET notam_number = 'A2809/26 NOTAMN' WHERE work_order_no = 'WO-DPS-2026-088' AND (notam_number IS NULL OR notam_number = '')").run();
+
+  // 2. Seed realistic BKFP Flight Calibration / Ground Check records per ICAO Doc 8071 (idempotent)
+  const fcCount = db.prepare('SELECT COUNT(*) c FROM flight_calibrations').get().c;
+  if (fcCount === 0) {
+    const findEq = (code) => db.prepare('SELECT id, branch_id FROM equipment WHERE code = ?').get(code);
+    const insFc = db.prepare(`
+      INSERT INTO flight_calibrations (
+        branch_id, equipment_id, cal_type, cal_date, next_due_date, interval_days,
+        aircraft_reg, inspector_agency, report_number, result, key_parameters, notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+
+    const ilsCgk = findEq('NAV-ILS-001');
+    if (ilsCgk) {
+      insFc.run(ilsCgk.branch_id, ilsCgk.id, 'FLIGHT_CHECK', fmt(-55), fmt(125), 180, 'PK-CAC (King Air 350i)', 'Balai Kalibrasi Fasilitas Penerbangan (BKFP)', 'FC-BKFP-2026-WIII-014', 'UNRESTRICTED', 'LOC Align: 0.002 DDM | GP Angle: 3.00 deg | Width: 0.71 deg — CAT I PASS', 'Lulus penuh kategori I tanpa pembatasan sektor.');
+    }
+    const dvorCgk = findEq('NAV-DVOR-001');
+    if (dvorCgk) {
+      insFc.run(dvorCgk.branch_id, dvorCgk.id, 'FLIGHT_CHECK', fmt(-160), fmt(20), 180, 'PK-CAD (King Air 350i)', 'Balai Kalibrasi Fasilitas Penerbangan (BKFP)', 'FC-BKFP-2026-WIII-008', 'RESTRICTED', 'TX-1 Max Bearing Err: 0.7 deg | TX-2 Observasi pasca ganti MSG Board', 'Jatuh tempo flight check berkala H-20 — jadwalkan pesawat kalibrasi BKFP.');
+    }
+    const mssrCgk = findEq('SUR-MSSR-001');
+    if (mssrCgk) {
+      insFc.run(mssrCgk.branch_id, mssrCgk.id, 'GROUND_CHECK', fmt(-40), fmt(140), 180, 'Ground Target / Transponder Test', 'Tim Evaluasi Radar AirNav Pusat', 'GC-AN-2026-WIII-021', 'UNRESTRICTED', 'Range Accuracy: +/- 42m | Azimuth Err: 0.04 deg | Mode-S Reply: 99.4%', 'Verifikasi ground target & coverage pasca PM triwulanan.');
+    }
+    const ilsSub = findEq('SUB-NAV-ILS-001');
+    if (ilsSub) {
+      insFc.run(ilsSub.branch_id, ilsSub.id, 'FLIGHT_CHECK', fmt(-190), fmt(-10), 180, 'PK-CAC (King Air 350i)', 'Balai Kalibrasi Fasilitas Penerbangan (BKFP)', 'FC-BKFP-2026-WARR-009', 'UNRESTRICTED', 'LOC Align: 0.003 DDM | GP Angle: 3.01 deg | CAT I PASS', 'OVERDUE 10 hari — koordinasi jadwal penerbangan kalibrasi BKFP segera!');
+    }
+    const dvorDps = findEq('DPS-NAV-DVOR-001');
+    if (dvorDps) {
+      insFc.run(dvorDps.branch_id, dvorDps.id, 'SPECIAL_FC', fmt(-120), fmt(60), 180, 'PK-CAD (King Air 350i)', 'Balai Kalibrasi Fasilitas Penerbangan (BKFP)', 'FC-BKFP-2026-WADD-011', 'RESTRICTED', 'DVOR Unrestricted | DME 435 perlu Special Flight Check pasca perbaikan RF Driver', 'Wajib Special Flight Check setelah modul DME selesai diperbaiki.');
+    }
+  }
+
+  // 3. Seed realistic QA Audit Findings (NCR & CAPA) across branches (idempotent)
+  const ncrCount = db.prepare('SELECT COUNT(*) c FROM ncr_capa').get().c;
+  if (ncrCount === 0) {
+    const getBr = (code) => db.prepare('SELECT id FROM branches WHERE code = ?').get(code)?.id || 1;
+    const findEqId = (code) => db.prepare('SELECT id FROM equipment WHERE code = ?').get(code)?.id || null;
+    const insNcr = db.prepare(`
+      INSERT INTO ncr_capa (
+        branch_id, equipment_id, ncr_no, source, severity, title, finding_description,
+        regulatory_ref, root_cause, corrective_action, preventive_action,
+        pic_name, due_date, status, closed_by, closed_at, verification_notes, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    `);
+
+    insNcr.run(
+      getBr('WADD'),
+      findEqId('DPS-NAV-DVOR-001'),
+      'NCR-WADD-2026-001',
+      'OCCURRENCE',
+      'MAJOR',
+      'Stok Spare RF Driver Board DME 435 Kosong Saat Gangguan Operasional',
+      'Saat terjadi shutdown otomatis pada DME 435 Ngurah Rai (WO-DPS-2026-088), stok spare RF Driver Board di gudang cabang kosong sehingga memperpanjang durasi NOTAM.',
+      'CASR Part 171.045 / ICAO Annex 10 Vol. I (Availability 99.9%)',
+      'Reorder level spare part kritis DME belum memperhitungkan lead time pengadaan modul import 90 hari.',
+      'Kirim pinjaman modul RF Driver dari Gudang Cadangan Pusat/JATSC untuk pemulihan segera DME BLI.',
+      'Tetapkan stok minimum wajib = 1 unit per cabang utama & aktifkan notifikasi low-stock otomatis di SIPAL AirNav.',
+      'I Made Surya Darma, S.T.',
+      fmt(7),
+      'IN_PROGRESS',
+      '',
+      null,
+      ''
+    );
+
+    insNcr.run(
+      getBr('WIII'),
+      null,
+      'NCR-WIII-2026-002',
+      'INTERNAL_AUDIT',
+      'MINOR',
+      'Alat Ukur Insulation Tester (CAL-WIII-004) Melewati Batas Kalibrasi Tahunan',
+      'Audit QA internal menemukan 1 unit Fluke 1507 (S/N FLK-1507-33104) melewati tanggal jatuh tempo kalibrasi selama 15 hari.',
+      'CASR Part 145.109 / ISO 9001:2015 Klausul 7.1.5',
+      'Jadwal pengiriman kalibrasi ke lab KAN tertunda karena pergantian vendor kalibrasi tahunan.',
+      'Pasang tag OUT_OF_SERVICE / blokir otomatis di SIPAL AirNav dan kirim unit ke Lab Kalibrasi KAN.',
+      'Aktifkan pemantauan H-30 di menu Alat Ukur & Kalibrasi setiap awal bulan oleh Koordinator Lab.',
+      'Andi Pratama, A.Md.T.',
+      fmt(14),
+      'VERIFICATION',
+      '',
+      null,
+      'Unit sudah diblokir di sistem & PO kalibrasi KAN telah diterbitkan; menunggu sertifikat baru.'
+    );
+
+    insNcr.run(
+      getBr('WARR'),
+      findEqId('SUB-NAV-ILS-001'),
+      'NCR-WARR-2026-003',
+      'DJPU_AUDIT',
+      'OBSERVATION',
+      'Standardisasi Pencatatan Parameter As-Found & As-Left pada PM Mingguan ILS',
+      'Inspektur DJPU merekomendasikan pencatatan nilai ukur As-Found dan As-Left secara terstruktur beserta nomor sertifikat alat ukur pada setiap E-Logbook PM.',
+      'CASR Part 171 / MOS 171 Pemeliharaan Navigasi',
+      'Format log sebelumnya masih berupa catatan teks bebas tanpa kolom khusus As-Found/As-Left.',
+      'Terapkan form Task Card As-Found/As-Left dan Traceability Alat Ukur di SIPAL AirNav untuk seluruh cabang.',
+      'Wajibkan verifikasi kelengkapan Task Card sebelum Inspektor menerbitkan Sertifikat RTS.',
+      'Agus Wahyudi, S.T.',
+      fmt(-5),
+      'CLOSED',
+      'Ir. Budi Santoso, M.T.',
+      fmt(-3) + ' 14:20:00',
+      'Telah diverifikasi implementasinya di SIPAL AirNav Tahap 2 & sertifikat RTS PDF. Temuan dinyatakan CLOSED.'
+    );
   }
 }

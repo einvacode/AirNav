@@ -43,6 +43,8 @@ const TABLES_IN_ORDER = [
   'stock_movements',
   'attachments',
   'test_equipment',
+  'flight_calibrations',
+  'ncr_capa',
   'audit_logs',
 ];
 

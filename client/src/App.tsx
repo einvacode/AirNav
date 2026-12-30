@@ -16,6 +16,7 @@ const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ defa
 const BranchesPage = lazy(() => import('./pages/BranchesPage').then((m) => ({ default: m.BranchesPage })));
 const BackupSyncPage = lazy(() => import('./pages/BackupSyncPage').then((m) => ({ default: m.BackupSyncPage })));
 const AuditAmoPage = lazy(() => import('./pages/AuditAmoPage').then((m) => ({ default: m.AuditAmoPage })));
+const QaReliabilityPage = lazy(() => import('./pages/QaReliabilityPage').then((m) => ({ default: m.QaReliabilityPage })));
 const UsersSettingsPage = lazy(() => import('./pages/UsersSettingsPage').then((m) => ({ default: m.UsersSettingsPage })));
 
 function PageLoader() {
@@ -56,6 +57,7 @@ function AppRoutes() {
           <Route path="/reports" element={<ReportsPage />} />
           <Route path="/branches" element={<BranchesPage />} />
           <Route path="/audit" element={<AuditAmoPage />} />
+          <Route path="/qa-amo" element={<QaReliabilityPage />} />
           <Route path="/backup" element={<BackupSyncPage />} />
           <Route path="/settings" element={<UsersSettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

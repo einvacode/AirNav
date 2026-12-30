@@ -293,8 +293,8 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
         downtime_minutes, symptoms, root_cause, actions_taken, measurements,
         condition_before, condition_after, technician_name, supervisor_name, cost, notes, created_by,
         amo_status, technician_user_id, technician_license_no, is_locked,
-        doc_reference, tools_used_json, task_measurements_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        doc_reference, tools_used_json, task_measurements_json, notam_number
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
     `).run(
       Number(b.equipment_id),
       b.schedule_id ? Number(b.schedule_id) : null,
@@ -320,7 +320,8 @@ router.post('/', requireAuth, requireRole('hq_admin', 'branch_admin', 'technicia
       techLicenseNo,
       docReference,
       JSON.stringify(toolsUsed),
-      JSON.stringify(taskMeasurements)
+      JSON.stringify(taskMeasurements),
+      String(b.notam_number || '').trim()
     );
 
     const maintId = info.lastInsertRowid;
@@ -484,7 +485,7 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
       work_order_no = ?, type = ?, title = ?, start_date = ?, end_date = ?,
       downtime_minutes = ?, symptoms = ?, root_cause = ?, actions_taken = ?, measurements = ?,
       condition_before = ?, condition_after = ?, technician_name = ?, supervisor_name = ?,
-      cost = ?, notes = ?, amo_status = ?
+      cost = ?, notes = ?, amo_status = ?, notam_number = ?
     WHERE id = ?
   `).run(
     b.work_order_no ?? existing.work_order_no,
@@ -504,6 +505,7 @@ router.put('/:id', requireAuth, requireRole('hq_admin', 'branch_admin', 'technic
     b.cost !== undefined ? Number(b.cost) || 0 : existing.cost,
     b.notes ?? existing.notes,
     nextAmoStatus,
+    b.notam_number !== undefined ? String(b.notam_number || '').trim() : (existing.notam_number || ''),
     id
   );
 

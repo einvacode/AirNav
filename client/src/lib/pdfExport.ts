@@ -397,7 +397,7 @@ export async function exportRtsCertificatePdf(log: MaintenanceLog, settings?: Ap
     columnStyles: { 0: { fontStyle: 'bold', fillColor: [241, 245, 249], cellWidth: 42 } },
     body: [
       ['Judul Pekerjaan', log.title],
-      ['Ref. Dokumen / SOP', log.doc_reference || '-'],
+      ['Ref. Dokumen / SOP', `${log.doc_reference || '-'}${log.notam_number ? `  |  NOTAM: ${log.notam_number}` : ''}`],
       ['Gejala / Temuan Awal', log.symptoms || '-'],
       ['Analisis Root Cause', log.root_cause || '-'],
       ['Tindakan Pemeliharaan', log.actions_taken || '-'],
